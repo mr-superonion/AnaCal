@@ -9,17 +9,17 @@ reconvolved image normalised as the removed GaussFit::measure_flux did
 
 Checks: the default (sigma_psf <= 0) is unchanged and equals the
 symmetric split sigma_psf = sigma_shapelets / sqrt(2); a point source's
-flux follows the analytic aperture fraction; the removed numpy formula
-is reproduced on a reconvolved image for the flux_gauss0 and
-flux_gauss2 windows; the adaptive kernel's flux response carries the
-window's growth; the error paths.
+flux follows the analytic aperture fraction; flux_gauss1/2 of a bulge +
+disk galaxy seen through a Moffat PSF equal the Gaussian-aperture fluxes
+of the same galaxy rendered at the target Gaussian PSF; the adaptive
+kernel's flux response carries the window's growth; the error paths.
 """
 
 import anacal
 import numpy as np
 import pytest
 
-from ..fixtures import cosmos_centres, cosmos_scene
+from ..fixtures import cosmos_centres, cosmos_scene, load
 
 SCALE = 0.2
 NPIX = 64
@@ -64,17 +64,9 @@ def _process(img, psf, det, **cfg):
     )
 
 
-def _reconvolve(img, sigma_psf):
-    """The image (a delta PSF, so already deconvolved) smoothed with a
-    unit Gaussian of width sigma_psf, counts per pixel."""
-    kx = np.fft.fftfreq(NPIX, d=SCALE) * 2.0 * np.pi
-    k2 = kx[None, :] ** 2 + kx[:, None] ** 2
-    smooth = np.exp(-0.5 * k2 * sigma_psf**2)
-    return np.fft.ifft2(np.fft.fft2(img) * smooth).real
-
-
-def _old_gaussian_flux(data, sigma_meas2):
-    """GaussFit::measure_flux of AnaCal before d8b4ac1 (flux_gauss0/2):
+def _gaussian_aperture_flux(data, sigma_meas2):
+    """The Gaussian-aperture flux of an image, as GaussFit::measure_flux
+    of AnaCal before d8b4ac1 computed it:
     sum(w d) * 2 pi sigma_meas^2 / sum(w^2) / scale^2 with the window
     w = exp(-r^2 / 2 sigma_meas^2) about the source, r in arcsec."""
     x = (np.arange(NPIX) - NPIX // 2) * SCALE
@@ -137,27 +129,40 @@ def test_point_source_flux(sigma_psf):
     np.testing.assert_allclose(cat["flux_fpfs1"][0], expected, rtol=1e-10)
 
 
-@pytest.mark.parametrize("sigma_w2", [0.0, 0.2**2])
-@pytest.mark.parametrize(
-    "shape", [(0.5, 0.5, 0.0), (0.7, 0.4, 0.0), (0.45, 0.6, 0.3)]
-)
-def test_reproduces_removed_gaussian_aperture_flux(sigma_w2, shape):
-    """flux_gauss0 (window sigma_psf) and flux_gauss2 (window
-    sqrt(sigma_psf^2 + 0.2^2)) of the removed GaussFit::measure_flux on
-    the image reconvolved with sigma_psf = 0.38 are the fpfs1 flux of
-    the kernel sqrt(sigma_psf^2 + sigma_meas^2) with that sigma_psf."""
-    sigma_psf = 0.38
-    sigma_meas2 = sigma_psf**2 + sigma_w2
-    sigma = np.sqrt(sigma_psf**2 + sigma_meas2)
-    # the FPFS stamp is float32: round the image once so both formulas
-    # see the same pixels (the cast alone is a 1e-8 difference)
-    img = _gaussian_image(*shape).astype(np.float32).astype(np.float64)
-    old = _old_gaussian_flux(_reconvolve(img, sigma_psf), sigma_meas2)
-    cat = _process(
-        img, _delta(), _det_centre(),
-        sigma_shapelets1=sigma, sigma_psf=sigma_psf, kmax=None,
+@pytest.mark.parametrize("psf_key", ["moffat25", "moffat35"])
+def test_flux_gauss_of_bulge_disk_through_moffat(psf_key):
+    """An elliptical bulge + disk galaxy observed through a Moffat PSF:
+    flux_gauss{i} (PSF deconvolved, kernel flux_gauss_sigmas[i]) is the
+    Gaussian-aperture flux, in the window sqrt(sigma_i^2 - sigma_psf^2),
+    of the SAME galaxy rendered with the target Gaussian PSF of width
+    flux_gauss_sigma_psf (tests/data/fpfs_flux.fits).  The FPFS stamp
+    is float32, which sets the tolerance."""
+    fix = load("fpfs_flux")
+    cfg = anacal.fpfs.FpfsConfig(sigma_shapelets1=0.53)
+    assert cfg.flux_gauss_sigmas == (0.55, 0.70)
+    assert cfg.flux_gauss_sigma_psf == 0.4      # the PSF of gal_gauss
+    cat = anacal.fpfs.process_image(
+        fpfs_config=cfg,
+        mag_zero=30.0,
+        gal_array=np.asarray(fix[f"gal_{psf_key}"], dtype=np.float64),
+        psf_array=np.asarray(fix[f"psf_{psf_key}"], dtype=np.float64),
+        pixel_scale=SCALE,
+        noise_variance=1e-6,
+        detection=_det_centre(),
     )
-    np.testing.assert_allclose(cat["flux_fpfs1"][0], old, rtol=1e-8)
+    target = np.asarray(fix["gal_gauss"], dtype=np.float64)
+    fluxes = []
+    for i, sigma in enumerate(cfg.flux_gauss_sigmas):
+        ref = _gaussian_aperture_flux(
+            target, sigma**2 - cfg.flux_gauss_sigma_psf**2
+        )
+        np.testing.assert_allclose(
+            cat[f"flux_gauss{i + 1}"][0], ref, rtol=1e-6
+        )
+        fluxes.append(ref)
+    # the galaxy is resolved: the two apertures hold different fluxes,
+    # neither the total
+    assert 0.4 * FLUX < fluxes[0] < 0.7 * FLUX < fluxes[1] < FLUX
 
 
 def test_adaptive_flux_response_carries_the_window_growth():

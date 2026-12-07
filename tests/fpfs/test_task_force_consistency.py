@@ -209,11 +209,14 @@ def _make_task(sigma_arcsec, snr_peak_min, stamp_size):
     )
 
 
-def _forced(cat, img, psf, noise, var, sigma_arcsec, fp_kw):
+def _forced(cat, img, psf, noise, var, sigma_arcsec, fp_kw, sigma_psf=-1.0):
     """The forced measurement at the Task's centres, sigma_shapelets =
-    sigma_arcsec sqrt 2 and the Task's Fourier cutoff."""
+    sigma_arcsec sqrt 2 and the Task's Fourier cutoff.  ``sigma_psf`` is
+    the reconvolution PSF of the flux conversion (default: the symmetric
+    split, which is sigma_arcsec)."""
     cfg = anacal.fpfs.FpfsConfig(
-        sigma_shapelets1=sigma_arcsec * np.sqrt(2.0), c0=0.0
+        sigma_shapelets1=sigma_arcsec * np.sqrt(2.0), c0=0.0,
+        sigma_psf=sigma_psf,
     )
     assert cfg.kmax == anacal.task.KLIM_PIX
     det = np.zeros(len(cat), dtype=[("y", "f8"), ("x", "f8")])
@@ -266,7 +269,7 @@ def _assert_consistent(cat, fp):
 
 
 # ---------------------------------------------- tiled scene, input centres
-def _run_tiled(mode, seed=7):
+def _run_tiled(mode, seed=7, sigma_psf=-1.0):
     psf = np.asarray(load("ngmix_fpfs")["psf"], dtype=np.float64)
     rng = np.random.default_rng(seed)
     gal, centres = _render_galaxies(psf, rng)
@@ -293,7 +296,9 @@ def _run_tiled(mode, seed=7):
     )
     assert len(cat) == NTILE**2
     cat = cat[np.lexsort((cat["x1_det"], cat["x2_det"]))]
-    fp = _forced(cat, img, psf, noise, var, SIGMA_ARCSEC, fp_kw)
+    fp = _forced(
+        cat, img, psf, noise, var, SIGMA_ARCSEC, fp_kw, sigma_psf=sigma_psf
+    )
     return cat, fp, (psf, corr)
 
 
@@ -318,6 +323,30 @@ def test_task_force_consistency(mode):
         np.testing.assert_allclose(
             fp[f"flux_{k}_err"], np.sqrt(2.0) * fp0[f"flux_{k}_err"], rtol=1e-10
         )
+
+
+@pytest.mark.parametrize("mode", ["noiseless", "spectral"])
+def test_forced_m00_is_the_detection_m0(mode):
+    """The kernel that reproduces the detection's monopole: the Task
+    smooths the deconvolved image to a Gaussian PSF of sigma_arcsec and
+    weights it with a Gaussian window of sigma_arcsec, so the forced
+    measurement with sigma_psf = sigma_arcsec and sigma_shapelets =
+    sqrt(sigma_psf^2 + sigma_arcsec^2) = sigma_arcsec sqrt 2 gives
+    fpfs1_m00 = fpfs_m0, and flux_fpfs1 is that m00 times
+    4 pi sigma_arcsec^2.  Stated explicitly here, not through the
+    default split."""
+    cat, fp, _ = _run_tiled(mode, sigma_psf=SIGMA_ARCSEC)
+    np.testing.assert_allclose(cat["fpfs_m0"], fp["fpfs1_m00"], rtol=1e-10)
+    np.testing.assert_allclose(
+        fp["flux_fpfs1"],
+        cat["fpfs_m0"] * 4.0 * np.pi * SIGMA_ARCSEC**2,
+        rtol=1e-10,
+    )
+    # the explicit sigma_psf only relabels the split: every column but
+    # the flux family is that of the default
+    _, ref, _ = _run_tiled(mode)
+    np.testing.assert_array_equal(fp["fpfs1_m00"], ref["fpfs1_m00"])
+    np.testing.assert_allclose(fp["flux_fpfs1"], ref["flux_fpfs1"], rtol=1e-13)
 
 
 def test_corrections_change_response():

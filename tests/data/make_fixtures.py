@@ -221,6 +221,63 @@ def fpfs_force_measure():
     fx.write()
 
 
+FLUX_PSFS = {
+    "moffat25": dict(beta=2.5, fwhm=0.8),
+    "moffat35": dict(beta=3.5, fwhm=0.6, e1=0.03, e2=-0.02),
+}
+FLUX_SIGMA_PSF = 0.4
+
+
+def fpfs_flux():
+    """One elliptical bulge + disk galaxy (de Vaucouleurs + exponential,
+    different ellipticities) of 1000 counts, centred on pixel (32, 32)
+    of a 64 x 64 stamp: observed through each Moffat PSF of FLUX_PSFS
+    (with the pixel, like its PSF stamp), and the same galaxy convolved
+    with a Gaussian PSF of sigma FLUX_SIGMA_PSF, sampled at the pixel
+    centres (no pixel) -- the image the flux_gauss kernels target."""
+    fx = Fixture(os.path.join(HERE, "fpfs_flux.fits"))
+    scale, npix, flux = 0.2, 64, 1000.0
+    bulge = galsim.DeVaucouleurs(
+        half_light_radius=0.35, flux=0.3 * flux
+    ).shear(e1=0.15, e2=-0.10)
+    disk = galsim.Exponential(
+        half_light_radius=0.6, flux=0.7 * flux
+    ).shear(e1=-0.25, e2=0.20)
+    gal = (bulge + disk).shift(0.5 * scale, 0.5 * scale)
+
+    def draw(obj, method):
+        img = galsim.ImageD(ncol=npix, nrow=npix, scale=scale)
+        obj.drawImage(image=img, method=method)
+        return img.array
+
+    meta = dict(
+        flux=flux, scale=scale, bulge="deV hlr 0.35 e (0.15, -0.10) 30%",
+        disk="exp hlr 0.6 e (-0.25, 0.20) 70%",
+    )
+    for key, kw in FLUX_PSFS.items():
+        shear = {k: v for k, v in kw.items() if k in ("e1", "e2")}
+        psf_obj = moffat(kw["beta"], kw["fwhm"], **shear)
+        fx.add(
+            f"psf_{key}",
+            draw(psf_obj.shift(0.5 * scale, 0.5 * scale), "auto"),
+            scale=scale, **kw,
+        )
+        fx.add(
+            f"gal_{key}",
+            draw(galsim.Convolve(gal, psf_obj), "auto"),
+            psf=key, **meta,
+        )
+    fx.add(
+        "gal_gauss",
+        draw(
+            galsim.Convolve(gal, galsim.Gaussian(sigma=FLUX_SIGMA_PSF)),
+            "no_pixel",
+        ),
+        sigpsf=FLUX_SIGMA_PSF, method="no_pixel", **meta,
+    )
+    fx.write()
+
+
 def fpfs_noise_cov():
     fx = Fixture(os.path.join(HERE, "fpfs_noise_cov.fits"))
     fx.add(
@@ -893,6 +950,7 @@ if __name__ == "__main__":
         fpfs_process_image,
         fpfs_shearest,
         fpfs_force_measure,
+        fpfs_flux,
         fpfs_noise_cov,
         image_noise_variance,
         image,
