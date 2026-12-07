@@ -6,6 +6,7 @@ import numpy.lib.recfunctions as rfn
 from numpy.typing import NDArray
 
 from ._anacal.fpfs import ForceTask as _ForceTask
+from ._anacal.psfmodel import resize_array
 from ._anacal.fpfs import (
     FpfsImage,
 )
@@ -426,6 +427,7 @@ def _measure_kernel_catalog(
     adaptive=False,
     adaptive_ratio=1.0,
     flux_kernels=None,
+    psf_delta=None,
 ):
     """One kernel's finished forced catalog via the C++ ``ForceTask``.
 
@@ -449,6 +451,11 @@ def _measure_kernel_catalog(
     :func:`m00_to_flux` at ``(sigma, fpfs_config.flux_gauss_sigma_psf)``.
     Their mode-noise scalars come from :meth:`FpfsTask.m00_std_grid`
     over the same total noise spectrum as the kernel's own.
+
+    ``psf_delta`` (native ``psf_model`` only) is an ``(npix, npix)``
+    image, the average PSF residual: it is added to every per-source PSF
+    stamp, which is then normalised to unit sum, before the deconvolution
+    (see :func:`process_image`).
     """
     ftask = FpfsTask(
         npix=fpfs_config.npix,
@@ -620,6 +627,8 @@ def _measure_kernel_catalog(
         psf_offset_y=float(psf_offset[1]),
         renoise=renoise,
     )
+    if psf_delta is not None:
+        common.update(psf_delta=psf_delta)
     if adaptive:
         return force.process_image_adaptive(
             filter_table=table,
@@ -1362,6 +1371,7 @@ def process_image(
     renoise_delta: float = 0.01,
     noise_corr: NDArray | None = None,
     noise_rotated: bool = True,
+    psf_correction: NDArray | None = None,
     **kwargs,
 ):
     """Run the full FPFS measurement pipeline on an exposure.
@@ -1414,6 +1424,19 @@ def process_image(
             90-degree-rotated correlation function (xlens convention).
             ``noise2_array`` is never rotated: the filler must carry the
             image noise's own correlation.
+        psf_correction (NDArray | None): average PSF residual, an
+            odd-sized image centred on its middle pixel, in units of the
+            PSF flux.  The corrected PSF of every source is
+            ``PSF + psf_correction``, normalised to unit sum, on the
+            native per-source PSF (``psf_model``).  Every FPFS kernel --
+            fpfs1 (shapes and ``flux_fpfs1`` / ``s2n_fpfs1``), fpfs2 and
+            adaptive -- is measured with it; the Gaussian-aperture fluxes
+            (``flux_gauss*`` and their derivatives and errors) are
+            measured on the uncorrected PSF.  The image is added centred
+            on the stamp's centre pixel with no sub-pixel shift, which is
+            right only when the per-source PSF is drawn at a pixel centre
+            (anacal detections are); sources at fractional positions
+            would need it shifted with the PSF.
 
     Returns:
         NDArray: Structured FPFS catalogue (``catalog_columns`` per
@@ -1519,7 +1542,8 @@ def process_image(
                 )
 
     def measure(
-        sigma_shapelets, kernel, adaptive=False, ratio=1.0, flux=None
+        sigma_shapelets, kernel, adaptive=False, ratio=1.0, flux=None,
+        delta=None,
     ):
         return _measure_kernel_catalog(
             fpfs_config=fpfs_config,
@@ -1547,6 +1571,21 @@ def process_image(
             adaptive=adaptive,
             adaptive_ratio=ratio,
             flux_kernels=flux,
+            psf_delta=delta,
+        )
+
+    # PSF-model correction (the average PSF residual), on the grid of
+    # the per-source PSF stamp
+    delta = None
+    if psf_correction is not None:
+        if psf_model is None:
+            raise ValueError(
+                "psf_correction is applied to the native per-source PSF "
+                "(psf_model); correct the 2-D psf_array stamp instead"
+            )
+        delta = resize_array(
+            np.asarray(psf_correction, dtype=np.float64),
+            (fpfs_config.npix, fpfs_config.npix),
         )
 
     # One GIL-released C++ pass per kernel (fpfs.ForceTask, structured
@@ -1554,11 +1593,24 @@ def process_image(
     # column names -- the band prefix included -- so no numpy column
     # surgery or renaming happens here.  The flux_gauss kernels ride
     # along in the fpfs1 pass.
-    out_list = [
-        measure(fpfs_config.sigma_shapelets1, "fpfs1", flux=flux_kernels)
-    ]
+    fpfs1 = measure(
+        fpfs_config.sigma_shapelets1, "fpfs1", flux=flux_kernels,
+        delta=None if flux_kernels else delta,
+    )
+    if delta is not None and flux_kernels:
+        # the flux_gauss kernels stay those of the uncorrected PSF (the
+        # pass above); the fpfs1 kernel (shapes and flux_fpfs1 /
+        # s2n_fpfs1) comes from a second pass with the corrected PSF
+        corrected = measure(
+            fpfs_config.sigma_shapelets1, "fpfs1", delta=delta
+        )
+        for name in corrected.dtype.names:
+            fpfs1[name] = corrected[name]
+    out_list = [fpfs1]
     if fpfs_config.sigma_shapelets2 > 0:
-        out_list.append(measure(fpfs_config.sigma_shapelets2, "fpfs2"))
+        out_list.append(
+            measure(fpfs_config.sigma_shapelets2, "fpfs2", delta=delta)
+        )
     ratio = fpfs_config.adaptive_fpfs_kernel_ratio
     if (ratio >= ADAPTIVE_RATIO_MIN) and not fpfs_config.adaptive_sigma:
         raise ValueError(
@@ -1569,10 +1621,15 @@ def process_image(
         floor = fpfs_config.adaptive_sigma_floor
         if floor <= 0:
             floor = fpfs_config.sigma_shapelets1
-        out_list.append(measure(floor, ADAPTIVE_KERNEL, adaptive=True))
+        out_list.append(
+            measure(floor, ADAPTIVE_KERNEL, adaptive=True, delta=delta)
+        )
         if ratio >= ADAPTIVE_RATIO_MIN:
             out_list.append(
-                measure(floor, ADAPTIVE_KERNEL2, adaptive=True, ratio=ratio)
+                measure(
+                    floor, ADAPTIVE_KERNEL2, adaptive=True, ratio=ratio,
+                    delta=delta,
+                )
             )
 
     # A single kernel needs no merge; two kernels keep the original rfn

@@ -1093,6 +1093,29 @@ inline void resize_stamp_to(const Stamp& st, int npix, double* out) {
     resize_stamp_to(st, npix, npix, out);
 }
 
+// PSF-model correction, in place: psf (n values) becomes psf + delta,
+// normalised to unit sum (a PSF model is always normalised).  delta (the
+// average PSF residual) is on the grid of psf (see resize_stamp_to).
+// Returns false, leaving psf corrected but unnormalised, when the
+// corrected sum is not positive.  Pure C++, safe under a released GIL.
+inline bool correct_psf_stamp(
+    double* psf, std::size_t n, const double* delta
+) {
+    double sum = 0.0;
+    for (std::size_t p = 0; p < n; ++p) {
+        psf[p] += delta[p];
+        sum += psf[p];
+    }
+    if (!(sum > 0.0)) {
+        return false;
+    }
+    const double inv = 1.0 / sum;
+    for (std::size_t p = 0; p < n; ++p) {
+        psf[p] *= inv;
+    }
+    return true;
+}
+
 void pyExportPsfModel(py::module_& m);
 
 }  // namespace psfmodel

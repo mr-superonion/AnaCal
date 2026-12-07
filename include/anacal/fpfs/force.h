@@ -398,7 +398,14 @@ namespace anacal {
             const std::vector<FluxFilter>& flux_filters = {},
             const std::vector<double>& flux_std_m00 = {},
             const std::vector<double>& flux_sigmas = {},
-            double flux_sigma_psf = -1.0
+            double flux_sigma_psf = -1.0,
+            // Correction of the native per-source PSF: every drawn stamp
+            // (resized to npix x npix) gets psf_delta (npix x npix, the
+            // average PSF residual) added and is normalised to unit sum
+            // before the deconvolution.  Needs psf_model.
+            const std::optional<
+                py::array_t<double, py::array::c_style>
+            >& psf_delta=std::nullopt
         ) {
             if (filter_image.ndim() != 3) {
                 throw std::runtime_error(
@@ -410,7 +417,8 @@ namespace anacal {
                 gal_array, psf_array, det, std_m00, out_dtype,
                 noise_array, noise2_array, n_mask_base, n_mask_base_max,
                 psf_model, psf_offset_x, psf_offset_y, renoise,
-                flux_filters, flux_std_m00, flux_sigmas, flux_sigma_psf
+                flux_filters, flux_std_m00, flux_sigmas, flux_sigma_psf,
+                psf_delta
             );
         };
 
@@ -447,7 +455,11 @@ namespace anacal {
             const std::shared_ptr<psfmodel::PerSourcePsf>& psf_model=nullptr,
             double psf_offset_x=0.0,
             double psf_offset_y=0.0,
-            const renoise::Setup* renoise=nullptr
+            const renoise::Setup* renoise=nullptr,
+            // per-source PSF correction, as in process_image
+            const std::optional<
+                py::array_t<double, py::array::c_style>
+            >& psf_delta=std::nullopt
         ) {
             if (filter_table.ndim() != 4) {
                 throw std::runtime_error(
@@ -501,7 +513,8 @@ namespace anacal {
                 gal_array, psf_array, det, 0.0, out_dtype,
                 noise_array, noise2_array, n_mask_base, n_mask_base_max,
                 psf_model, psf_offset_x, psf_offset_y, renoise,
-                {}, {}, {}, -1.0
+                {}, {}, {}, -1.0,
+                psf_delta
             );
         };
 
@@ -531,7 +544,10 @@ namespace anacal {
             const std::vector<FluxFilter>& flux_filters,
             const std::vector<double>& flux_std_m00,
             const std::vector<double>& flux_sigmas,
-            double flux_sigma_psf
+            double flux_sigma_psf,
+            const std::optional<
+                py::array_t<double, py::array::c_style>
+            >& psf_delta
         ) {
             const bool adaptive = (ad != nullptr);
             const int n_flux = static_cast<int>(flux_filters.size());
@@ -615,6 +631,25 @@ namespace anacal {
                     "FPFS Error: psf_array must be a single 2-D stamp; "
                     "per-source PSFs are provided via psf_model."
                 );
+            }
+            // Per-source PSF correction (see process_image): pointers taken
+            // here, under the GIL, and only read inside the loop.
+            const double* delta = nullptr;
+            if (psf_delta.has_value()) {
+                if (!native_psf) {
+                    throw std::runtime_error(
+                        "FPFS Error: the per-source PSF correction needs "
+                        "a native psf_model."
+                    );
+                }
+                if ((psf_delta->ndim() != 2) ||
+                    (psf_delta->shape(0) != npix) ||
+                    (psf_delta->shape(1) != npix)) {
+                    throw std::runtime_error(
+                        "FPFS Error: psf_delta must be npix x npix."
+                    );
+                }
+                delta = psf_delta->data();
             }
             const bool do_mask_cut = (
                 n_mask_base.has_value() && n_mask_base_max.has_value()
@@ -1002,6 +1037,28 @@ namespace anacal {
                             }
                             std::memset(row_ptr, 0, row_size);
                             continue;
+                        }
+                        if (delta != nullptr) {
+                            // PSF correction of this source, normalised
+                            // to unit sum.  NOTE: delta is added centred
+                            // on the stamp's centre pixel (npix / 2),
+                            // with no sub-pixel shift.  That matches the
+                            // drawn PSF only when it is drawn at a pixel
+                            // centre (mx, my integer), as for anacal
+                            // detections; for a source at a fractional
+                            // position compute_image shifts the PSF and
+                            // delta would have to be shifted the same way.
+                            if (!psfmodel::correct_psf_stamp(
+                                    psf_scratch.data(),
+                                    static_cast<std::size_t>(npix) * npix,
+                                    delta)) {
+                                if (mv_mut) {
+                                    mv_mut[j] =
+                                        psfmodel::psf_invalid_mask_value;
+                                }
+                                std::memset(row_ptr, 0, row_size);
+                                continue;
+                            }
                         }
                         img_obj.set_r_raw(
                             psf_scratch.data(), npix, npix, false

@@ -75,7 +75,10 @@ pyExportFpfsForce(py::module_& fpfs) {
             "column names (see catalog_columns for the field order).  "
             "flux_filters / flux_std_m00 / flux_sigmas / flux_sigma_psf "
             "add flux-only kernels measured in the same pass: per kernel "
-            "the 7 flux_family_columns follow the catalog_columns.",
+            "the 7 flux_family_columns follow the catalog_columns.  "
+            "psf_delta (npix x npix, the average PSF residual) corrects "
+            "the native per-source PSF: it is added to each drawn stamp, "
+            "which is then normalised to unit sum.",
             py::arg("gal_array"),
             py::arg("psf_array"),
             py::arg("filter_image"),
@@ -93,7 +96,8 @@ pyExportFpfsForce(py::module_& fpfs) {
             py::arg("flux_filters")=std::vector<FluxFilter>(),
             py::arg("flux_std_m00")=std::vector<double>(),
             py::arg("flux_sigmas")=std::vector<double>(),
-            py::arg("flux_sigma_psf")=-1.0
+            py::arg("flux_sigma_psf")=-1.0,
+            py::arg("psf_delta")=py::none()
         )
         .def("process_image_adaptive", &ForceTask::process_image_adaptive,
             "Adaptive-kernel ('afpfs') measurement: every source uses "
@@ -119,7 +123,8 @@ pyExportFpfsForce(py::module_& fpfs) {
             py::arg("psf_model")=py::none(),
             py::arg("psf_offset_x")=0.0,
             py::arg("psf_offset_y")=0.0,
-            py::arg("renoise")=py::none()
+            py::arg("renoise")=py::none(),
+            py::arg("psf_delta")=py::none()
         );
     // n_mask_base sentinel for PSF-invalid sources (always skipped).
     fpfs.attr("PSF_INVALID_MASK_VALUE") =
