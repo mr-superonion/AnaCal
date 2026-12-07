@@ -8,8 +8,9 @@ reconvolved image normalised as the removed GaussFit::measure_flux did
 (sum(w d) 2 pi sigma_w^2 / sum(w^2)) is m00 * 4 pi sigma_w^2.
 
 Checks: the default (sigma_psf <= 0) is unchanged and equals the
-symmetric split sigma_psf = sigma_shapelets / sqrt(2); a point source's
-flux follows the analytic aperture fraction; flux_gauss1/2 of a bulge +
+symmetric split sigma_psf = sigma_shapelets / sqrt(2); a point source
+seen through a Moffat PSF gives the analytic aperture fraction (its
+input flux for the symmetric split); flux_gauss1/2 of a bulge +
 disk galaxy seen through a Moffat PSF equal the Gaussian-aperture fluxes
 of the same galaxy rendered at the target Gaussian PSF; the adaptive
 kernel's flux response carries the window's growth; the error paths.
@@ -109,24 +110,41 @@ def test_symmetric_split_is_the_default():
             np.testing.assert_array_equal(sym[name], ref[name])
 
 
-@pytest.mark.parametrize("sigma_psf", [-1.0, 0.3, 0.45, 0.55])
-def test_point_source_flux(sigma_psf):
-    """A point source of flux F: the aperture of width sigma_w on the
-    reconvolved PSF holds F sigma_w^2 / (sigma_psf^2 + sigma_w^2), and
-    the normalisation doubles it: 2 F sigma_w^2 / sigma_shapelets^2 (F
-    itself for the symmetric split)."""
+@pytest.mark.parametrize("psf_key", ["moffat25", "moffat35"])
+@pytest.mark.parametrize("sigma_psf", [-1.0, "sqrt2", 0.3, 0.45, 0.55])
+def test_point_source_flux(psf_key, sigma_psf):
+    """A point source of flux F observed through a Moffat PSF (the
+    image is F times the PSF stamp, so the deconvolution has real work
+    to do).  The aperture of width sigma_w on the reconvolved PSF holds
+    F sigma_w^2 / (sigma_psf^2 + sigma_w^2), and the normalisation
+    doubles it: 2 F sigma_w^2 / sigma_shapelets^2.  With sigma_psf =
+    sigma_shapelets / sqrt(2) -- given explicitly ("sqrt2") or as the
+    default (-1) -- that is the input flux F itself.  The flux_gauss
+    kernels measured alongside follow the same fraction with their own
+    sizes.  The FPFS stamp is float32, which sets the tolerance."""
     sigma = 0.6
-    img = np.zeros((NPIX, NPIX))
-    img[NPIX // 2, NPIX // 2] = FLUX
+    if sigma_psf == "sqrt2":
+        sigma_psf = sigma / np.sqrt(2.0)
+    psf = np.asarray(load("fpfs_flux")[f"psf_{psf_key}"], dtype=np.float64)
+    psf = psf / psf.sum()
     cat = _process(
-        img, _delta(), _det_centre(),
+        FLUX * psf, psf, _det_centre(),
         sigma_shapelets1=sigma, sigma_psf=sigma_psf,
     )
-    if sigma_psf <= 0:
+    if sigma_psf <= 0 or sigma_psf == sigma / np.sqrt(2.0):
         expected = FLUX
     else:
         expected = 2.0 * FLUX * (sigma**2 - sigma_psf**2) / sigma**2
-    np.testing.assert_allclose(cat["flux_fpfs1"][0], expected, rtol=1e-10)
+    np.testing.assert_allclose(cat["flux_fpfs1"][0], expected, rtol=1e-7)
+    cfg = anacal.fpfs.FpfsConfig(sigma_shapelets1=sigma)
+    for i, sg in enumerate(cfg.flux_gauss_sigmas):
+        frac = 2.0 * (sg**2 - cfg.flux_gauss_sigma_psf**2) / sg**2
+        np.testing.assert_allclose(
+            cat[f"flux_gauss{i + 1}"][0], FLUX * frac, rtol=1e-7
+        )
+    # flux_gauss1 is the symmetric split (0.4 sqrt 2 on a 0.4 PSF): the
+    # point source's total flux
+    np.testing.assert_allclose(cat["flux_gauss1"][0], FLUX, rtol=1e-7)
 
 
 @pytest.mark.parametrize("psf_key", ["moffat25", "moffat35"])
@@ -139,7 +157,7 @@ def test_flux_gauss_of_bulge_disk_through_moffat(psf_key):
     is float32, which sets the tolerance."""
     fix = load("fpfs_flux")
     cfg = anacal.fpfs.FpfsConfig(sigma_shapelets1=0.53)
-    assert cfg.flux_gauss_sigmas == (0.55, 0.70)
+    assert cfg.flux_gauss_sigmas == pytest.approx((0.4 * np.sqrt(2.0), 0.70))
     assert cfg.flux_gauss_sigma_psf == 0.4      # the PSF of gal_gauss
     cat = anacal.fpfs.process_image(
         fpfs_config=cfg,
@@ -281,7 +299,7 @@ def test_flux_gauss_kernels_match_fixed_kernels(mode, with_noise):
     same transforms, deconvolution, noise treatment and conversion
     (FAMILY_RTOL)."""
     cfg = anacal.fpfs.FpfsConfig(sigma_shapelets1=0.53)
-    assert cfg.flux_gauss_sigmas == (0.55, 0.70)
+    assert cfg.flux_gauss_sigmas == pytest.approx((0.4 * np.sqrt(2.0), 0.70))
     assert cfg.flux_gauss_sigma_psf == 0.4
     cat = _cosmos_run(cfg, mode, with_noise)
     for i, sg in enumerate(cfg.flux_gauss_sigmas):

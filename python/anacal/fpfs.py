@@ -1259,7 +1259,7 @@ class FpfsConfig:
     """Weighting parameter for m00 for ellipticity definition (flux scale,
     at THRESHOLD_REF_MAG_ZERO)."""
 
-    flux_gauss_sigmas: tuple = (0.55, 0.70)
+    flux_gauss_sigmas: tuple = (0.4 * 2.0**0.5, 0.70)
     """Kernel sizes [arcsec] of the extra flux-only kernels measured in
     the fpfs1 pass: the i-th gives the family ``flux_gauss{i+1}``,
     ``dflux_gauss{i+1}_dg{1,2}``, ``flux_gauss{i+1}_err``,
@@ -1267,8 +1267,10 @@ class FpfsConfig:
     fixed kernel of that size would give with
     ``sigma_psf = flux_gauss_sigma_psf``, i.e. the Gaussian-aperture
     flux in the window sqrt(sigma^2 - sigma_psf^2) of the image
-    reconvolved with sigma_psf (``m00_to_flux``).  Empty disables
-    them."""
+    reconvolved with sigma_psf (``m00_to_flux``).  The first default,
+    ``flux_gauss_sigma_psf * sqrt(2)`` = 0.566, is the symmetric split
+    (window = PSF), for which a point source reads its total flux.
+    Empty disables them."""
 
     flux_gauss_sigma_psf: float = 0.4
     """Reconvolution PSF width [arcsec] of the ``flux_gauss`` flux
