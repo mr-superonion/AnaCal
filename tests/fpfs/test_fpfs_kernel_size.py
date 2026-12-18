@@ -221,14 +221,14 @@ def _force(bd, det, **kw):
     return F.process_image(fpfs_config=cfg, detection=det, **bd)
 
 
-def _bound(u, s_base=FLOOR, s_max=None):
-    """sigma^2 of the kernel: the smooth bounds of s_base^2 + u."""
-    s_max = 3.0 * s_base if s_max is None else s_max
+def _bound(u, s_base=FLOOR, s_gal_max=1.2):
+    """sigma^2 of the kernel: s_base^2 + u, with u as given up to
+    (s_gal_max / 1.2)^2 and smoothly capped at s_gal_max^2 above, and the
+    sum smoothly floored at s_base^2."""
+    hi, lo = s_gal_max**2, (s_gal_max / 1.2) ** 2
+    u = np.where(u > lo, lo + (hi - lo) * np.tanh((u - lo) / (hi - lo)), u)
     eps = 0.02 * s_base**2
-    d = s_base**2 + u - s_max**2
-    y = s_max**2 + 0.5 * (d - np.sqrt(d * d + eps * eps))
-    d = y - s_base**2
-    return s_base**2 + 0.5 * (d + np.sqrt(d * d + eps * eps))
+    return s_base**2 + 0.5 * (u + np.sqrt(u * u + eps * eps))
 
 
 def _true_size2(e, g=(0.0, 0.0)):
@@ -344,7 +344,7 @@ def test_frozen_width_is_the_fixed_kernel(spectral, monkeypatch):
     same pass."""
     monkeypatch.setattr(
         F, "kernel_sigma",
-        lambda u, d1, d2, sigma_base, sigma_max: (
+        lambda u, d1, d2, sigma_base, galaxy_sigma_max: (
             np.full(len(u), sigma_base), 0.0 * d1, 0.0 * d2
         ),
     )
@@ -583,25 +583,60 @@ def test_options():
     rec = _given_size(det, U_TRUE)
     with pytest.raises(ValueError, match="leave sigma_psf unset"):
         _force(bd, rec, kernel_size_from="fpfs", sigma_psf=0.3)
-    for bad in (0.5 * FLOOR, 3.5):
-        with pytest.raises(ValueError, match="kernel_sigma_max"):
-            _force(bd, rec, kernel_size_from="fpfs", kernel_sigma_max=bad)
+    for bad in (-1.0, 0.0, 3.0):
+        with pytest.raises(ValueError, match="galaxy_sigma_max"):
+            _force(bd, rec, kernel_size_from="fpfs", galaxy_sigma_max=bad)
 
 
 def test_kernel_bounds():
-    """The width stays between the point-source kernel and the cap, and
-    its response is the derivative of the bounded width."""
+    """The width stays between the point-source kernel and that of the
+    capped galaxy size, and its response is the derivative of the bounded
+    width."""
     u = np.linspace(-0.3, 4.0, 60)
     one, zero = np.ones_like(u), np.zeros_like(u)
-    sig, d1, d2 = F.kernel_sigma(u, one, zero, FLOOR, 1.2)
-    assert np.all(sig > FLOOR) and np.all(sig < 1.2 + 1e-3)
+    sig, d1, d2 = F.kernel_sigma(u, one, zero, FLOOR, 0.9)
+    assert np.all(sig > FLOOR)
+    assert np.all(sig**2 < FLOOR**2 + 0.9**2 + 1e-3)
     assert np.all(np.diff(sig) > 0) and np.all(d2 == 0.0)
     h = 1e-6
-    up, dn = (F.kernel_sigma(u + s, one, zero, FLOOR, 1.2)[0] for s in (h, -h))
+    up, dn = (F.kernel_sigma(u + s, one, zero, FLOOR, 0.9)[0] for s in (h, -h))
     np.testing.assert_allclose(
         d1, (up - dn) / (2 * h), rtol=1e-5, atol=1e-7
     )
-    np.testing.assert_allclose(sig**2, _bound(u, s_max=1.2), rtol=1e-13)
+    np.testing.assert_allclose(sig**2, _bound(u, s_gal_max=0.9), rtol=1e-13)
+
+
+def test_cap_leaves_sizes_below_one_arcsec_alone():
+    """Below sigma_g = 1 arcsec the result does not depend on the cap at
+    all; above, value, slope and curvature join on smoothly."""
+    u = np.linspace(-0.3, 1.0, 40)
+    y, slope, curv = F._smooth_cap(u, 1.0, 1.44)
+    np.testing.assert_array_equal(y, u)
+    np.testing.assert_array_equal(slope, 1.0)
+    np.testing.assert_array_equal(curv, 0.0)
+    h = 1e-5
+    y, slope, curv = F._smooth_cap(np.array([1.0 + h]), 1.0, 1.44)
+    np.testing.assert_allclose(y, 1.0 + h, rtol=1e-13)
+    np.testing.assert_allclose(slope, 1.0, rtol=1e-8)
+    np.testing.assert_allclose(curv, 0.0, atol=2e-4)
+    v = np.linspace(1.01, 3.0, 30)
+    (yu, su, _), (yd, sd, _) = (
+        F._smooth_cap(v + s, 1.0, 1.44) for s in (h, -h)
+    )
+    y, slope, curv = F._smooth_cap(v, 1.0, 1.44)
+    np.testing.assert_allclose(slope, (yu - yd) / (2 * h), atol=1e-8)
+    np.testing.assert_allclose(curv, (su - sd) / (2 * h), atol=1e-8)
+
+
+def test_size_cap_is_the_same_for_every_psf():
+    """A galaxy above the default cap of 1.2 arcsec gets that size, with
+    no shear response, whatever the PSF of the band."""
+    u = np.array([4.0, 25.0, 1e4])
+    one = np.ones_like(u)
+    for s_base in (0.3, FLOOR, 0.8):
+        sig, d1, _ = F.kernel_sigma(u, one, one, s_base)
+        np.testing.assert_allclose(sig**2 - s_base**2, 1.2**2, rtol=2e-4)
+        np.testing.assert_allclose(d1, 0.0, atol=1e-5)
 
 
 def test_skipped_rows():

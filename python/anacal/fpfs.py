@@ -91,6 +91,11 @@ KERNEL_SIZE_COLUMNS = {
 FLUX_GAUSS_KERNEL = "gauss"
 # relative width of the smooth clamps of the size map (in sigma^2)
 _SIZE_CLAMP_EPS = 0.02
+#: default cap [arcsec] of the galaxy size sigma_g, the same in all bands
+GALAXY_SIGMA_MAX = 1.2
+# the cap starts to act at this fraction of it (1 arcsec by default);
+# smaller galaxies keep their size exactly
+_SIZE_CAP_START = 1.0 / 1.2
 
 
 def _smooth_max(y, lo, eps):
@@ -101,11 +106,16 @@ def _smooth_max(y, lo, eps):
     return lo + 0.5 * (d + r), 0.5 * (1.0 + d / r), 0.5 * eps**2 / r**3
 
 
-def _smooth_min(y, hi, eps):
-    """``y`` for y << hi, ``hi`` for y >> hi; value, d/dy and d2/dy2."""
-    d = y - hi
-    r = np.sqrt(d * d + eps * eps)
-    return hi + 0.5 * (d - r), 0.5 * (1.0 - d / r), -0.5 * eps**2 / r**3
+def _smooth_cap(y, start, hi):
+    """Exactly ``y`` up to ``start``, then a smooth approach to ``hi``
+    (tanh: value, slope and curvature are continuous at ``start``);
+    returns the value, d/dy and d2/dy2."""
+    width = hi - start
+    t = np.tanh(np.maximum(y - start, 0.0) / width)
+    slope = 1.0 - t * t
+    return np.where(y > start, start + width * t, y), slope, (
+        -2.0 * t * slope / width
+    )
 
 
 def galaxy_size2(detection: NDArray, size_from: str):
@@ -146,23 +156,26 @@ def kernel_size_columns(size_from: str) -> tuple:
 
 
 def kernel_sigma(
-    size2, dsize2_dg1, dsize2_dg2, sigma_base: float, sigma_max: float = -1.0,
+    size2, dsize2_dg1, dsize2_dg2, sigma_base: float,
+    galaxy_sigma_max: float = GALAXY_SIGMA_MAX,
 ):
     """Per-source size of the fpfs1 kernel,
     sigma^2 = sigma_base^2 + size2.
 
     ``sigma_base`` = sqrt(2) sigma_PSF is the kernel of a point source and
     ``size2`` the galaxy's own variance along one axis
-    (:func:`galaxy_size2`).  A smooth floor at ``sigma_base`` and a smooth
-    cap at ``sigma_max`` (<= 0: three times ``sigma_base``, at most 3
-    arcsec) keep sigma between the two with a derivative everywhere, so
-    dsigma/dg is that of the size actually used.
+    (:func:`galaxy_size2`).  ``size2`` is smoothly capped at
+    ``galaxy_sigma_max``^2 and used as it is below 1 / 1.2 of that sigma.
+    The cap does not depend on the PSF, so a capped galaxy has the same
+    size in every band.  A smooth floor keeps sigma above ``sigma_base``.
+    Both have a derivative everywhere, so dsigma/dg
+    is that of the size actually used.
 
     Returns:
         tuple[NDArray, NDArray, NDArray]: ``(sigma, dsigma_dg1,
         dsigma_dg2)`` in arcsec.
     """
-    y, slope, _ = _kernel_sigma2(size2, sigma_base, sigma_max)
+    y, slope, _ = _kernel_sigma2(size2, sigma_base, galaxy_sigma_max)
     sigma = np.sqrt(y)
     slope = slope / (2.0 * sigma)
     return (
@@ -172,23 +185,23 @@ def kernel_sigma(
     )
 
 
-def _kernel_sigma2(size2, sigma_base: float, sigma_max: float):
+def _kernel_sigma2(size2, sigma_base: float, galaxy_sigma_max: float):
     """sigma^2 of :func:`kernel_sigma` and its first and second
     derivative with respect to ``size2``."""
-    if sigma_max <= 0:
-        sigma_max = min(3.0 * sigma_base, 3.0)
-    if not 0.0 < sigma_base < sigma_max <= 3.0:
+    if not (sigma_base > 0.0 and galaxy_sigma_max > 0.0
+            and sigma_base**2 + galaxy_sigma_max**2 <= 9.0):
         raise ValueError(
-            "the kernel size needs 0 < sigma_base < kernel_sigma_max <= 3 "
-            f"arcsec, got {sigma_base} and {sigma_max}"
+            "the kernel size needs sigma_base > 0, galaxy_sigma_max > 0 and "
+            "sigma_base^2 + galaxy_sigma_max^2 <= (3 arcsec)^2, got "
+            f"{sigma_base} and {galaxy_sigma_max}"
         )
     s0sq = float(sigma_base) ** 2
+    cap = float(galaxy_sigma_max) ** 2
     # cap first, floor last: the floor is then strict
-    eps = _SIZE_CLAMP_EPS * s0sq
-    y, a1, a2 = _smooth_min(
-        s0sq + np.asarray(size2, dtype=np.float64), float(sigma_max) ** 2, eps
+    u, a1, a2 = _smooth_cap(
+        np.asarray(size2, dtype=np.float64), _SIZE_CAP_START**2 * cap, cap
     )
-    y, b1, b2 = _smooth_max(y, s0sq, eps)
+    y, b1, b2 = _smooth_max(s0sq + u, s0sq, _SIZE_CLAMP_EPS * s0sq)
     return y, a1 * b1, a2 * b1 + a1**2 * b2
 
 
@@ -196,7 +209,7 @@ def kernel_sigma2_err(
     detection: NDArray,
     size_from: str,
     sigma_base: float,
-    sigma_max: float = -1.0,
+    galaxy_sigma_max: float = GALAXY_SIGMA_MAX,
 ):
     """Uncertainty of the sigma^2 of :func:`kernel_sigma` [arcsec^2] and
     its shear responses, from the uncertainty of the galaxy size in the
@@ -214,7 +227,7 @@ def kernel_sigma2_err(
         np.asarray(detection[c], dtype=np.float64)
         for c in KERNEL_SIZE_COLUMNS[size_from][3:]
     )
-    _, slope, curv = _kernel_sigma2(size2, sigma_base, sigma_max)
+    _, slope, curv = _kernel_sigma2(size2, sigma_base, galaxy_sigma_max)
     return np.stack([
         slope * err,
         slope * derr1 + curv * du1 * err,
@@ -1335,9 +1348,11 @@ class FpfsConfig:
     the size's noise is not known: ``flux_fpfs1_err`` is the uncertainty
     at the given size and its response is set to zero."""
 
-    kernel_sigma_max: float = -1
-    """Smooth cap of the per-source kernel size [arcsec]; <= 0 uses three
-    times ``sigma_shapelets1``.  At most 3 arcsec."""
+    galaxy_sigma_max: float = GALAXY_SIGMA_MAX
+    """Smooth cap [arcsec] of the galaxy size sigma_g added to the PSF's in
+    the per-source kernel; sizes below 1 / 1.2 of it (1 arcsec by default)
+    are used as they are.  It does not depend on the PSF: give every band
+    the same value.  The widest kernel must stay below 3 arcsec."""
 
     shape_order: int = SHAPE_ORDER_DEFAULT
     """Order of the shear estimator: 2 measures the 9 shapelet modes
@@ -1553,12 +1568,12 @@ def process_image(
         direct = kernel_sigma(
             *galaxy_size2(detection, fpfs_config.kernel_size_from),
             sigma_base=fpfs_config.sigma_shapelets1,
-            sigma_max=fpfs_config.kernel_sigma_max,
+            galaxy_sigma_max=fpfs_config.galaxy_sigma_max,
         )
         direct_err = kernel_sigma2_err(
             detection, fpfs_config.kernel_size_from,
             sigma_base=fpfs_config.sigma_shapelets1,
-            sigma_max=fpfs_config.kernel_sigma_max,
+            galaxy_sigma_max=fpfs_config.galaxy_sigma_max,
         )
     if fpfs_config.sigma_psf > 0:
         kernel_sizes = [fpfs_config.sigma_shapelets1]
