@@ -833,7 +833,14 @@ inline double get_smoothed_variance(
     double sigma_arcsec,
     const py::array_t<double>& psf_stack,
     ssize_t band,
-    double variance
+    double variance,
+    // < 0: the variance of the smoothed image's pixels.  0, 1, 2: the
+    // (co)variances Var(m0), Cov(m0, D), Var(D) of the size ratio's
+    // moments, D = 2 m0 - m2, with m0 and m2 the Gaussian-weighted
+    // moments (width sigma_arcsec) of that image (GaussFit::measure_fpfs):
+    // the windows multiply the spectrum by exp(-k^2 sigma^2 / 2) / scale^2
+    // for m0 and by x = 2 k^2 sigma^2 times that for D
+    int size_power = -1
 ) {
     double variance_sm = 0.0;
     // number of pixels in x and y used to estimated noise variance
@@ -874,9 +881,21 @@ inline double get_smoothed_variance(
         for (int j = 0; j < npix; ++j) {
             for (int i = 0; i < kx_len; ++i) {
                 const int index = j * kx_len + i;
-                variance_sm += std::norm(
+                const double power = std::norm(
                     std::complex<double>(pfd[index][0], pfd[index][1])
                 );
+                if (size_power < 0) {
+                    variance_sm += power;
+                    continue;
+                }
+                const double dk = 2.0 * M_PI / (npix * scale);
+                const double k1 = i * dk;
+                const double k2 = ((j < npix / 2) ? j : j - npix) * dk;
+                const double q = (k1 * k1 + k2 * k2)
+                    * sigma_arcsec * sigma_arcsec;
+                const double s4 = scale * scale * scale * scale;
+                variance_sm += power * std::pow(2.0 * q, size_power)
+                    * std::exp(-q) / s4;
             }
         }
     }
@@ -995,7 +1014,8 @@ coadd_smoothed_variance(
     const std::vector<double>& sigma_bands,
     const py::array_t<double>& psf_stack,
     const std::vector<double>& variance,
-    const std::vector<double>& w
+    const std::vector<double>& w,
+    int size_power = -1
 ) {
     double out = 0.0;
     for (std::size_t b = 0; b < w.size(); ++b) {
@@ -1004,7 +1024,8 @@ coadd_smoothed_variance(
             sigma_of_band(sigma_bands, b, w.size()),
             psf_stack,
             static_cast<ssize_t>(b),
-            variance[b]
+            variance[b],
+            size_power
         );
     }
     return out;
@@ -1016,11 +1037,36 @@ coadd_smoothed_variance(
     double sigma_arcsec,
     const py::array_t<double>& psf_stack,
     const std::vector<double>& variance,
-    const std::vector<double>& w
+    const std::vector<double>& w,
+    int size_power = -1
 ) {
     return coadd_smoothed_variance(
-        scale, std::vector<double>{sigma_arcsec}, psf_stack, variance, w
+        scale, std::vector<double>{sigma_arcsec}, psf_stack, variance, w,
+        size_power
     );
+};
+
+// Noise covariance of the moments of the FPFS size ratio on the coadd:
+// {Var(m0), Cov(m0, D), Var(D)}, D = 2 m0 - m2.  A property of the cell
+// (noise, PSF, kernel), the same for every source in it.
+using SizeNoise = std::array<double, 3>;
+
+inline SizeNoise
+coadd_size_noise(
+    double scale,
+    double sigma_arcsec,
+    const py::array_t<double>& psf_stack,
+    // per moment order, the per-band variance
+    const std::array<std::vector<double>, 3>& variance,
+    const std::vector<double>& w
+) {
+    SizeNoise out{};
+    for (int p = 0; p < 3; ++p) {
+        out[p] = coadd_smoothed_variance(
+            scale, sigma_arcsec, psf_stack, variance[p], w, p
+        );
+    }
+    return out;
 };
 
 // The coadded qimage for one cell.  Bands are accumulated one at a time, so

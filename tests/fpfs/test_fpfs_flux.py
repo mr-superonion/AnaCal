@@ -12,8 +12,7 @@ symmetric split sigma_psf = sigma_shapelets / sqrt(2); a point source
 seen through a Moffat PSF gives the analytic aperture fraction (its
 input flux for the symmetric split); flux_gauss1/2 of a bulge +
 disk galaxy seen through a Moffat PSF equal the Gaussian-aperture fluxes
-of the same galaxy rendered at the target Gaussian PSF; the adaptive
-kernel's flux response carries the window's growth; the error paths.
+of the same galaxy rendered at the target Gaussian PSF; the error paths.
 """
 
 import anacal
@@ -183,50 +182,6 @@ def test_flux_gauss_of_bulge_disk_through_moffat(psf_key):
     assert 0.4 * FLUX < fluxes[0] < 0.7 * FLUX < fluxes[1] < FLUX
 
 
-def test_adaptive_flux_response_carries_the_window_growth():
-    """With a fixed sigma_psf only the window grows with the source's
-    kernel size: flux = m00 4 pi (sigma^2 - sigma_psf^2) and
-    dflux/dg = dm00/dg factor + m00 8 pi sigma dsigma/dg."""
-    gal, psf = cosmos_scene()
-    rng = np.random.RandomState(3)
-    noise = rng.normal(scale=0.37, size=gal.shape)
-    det0 = cosmos_centres()
-    fit = anacal.fpfs.ADAPTIVE_FIT_COLUMNS
-    det = np.zeros(
-        len(det0), dtype=[("y", "f8"), ("x", "f8")] + [(c, "f8") for c in fit]
-    )
-    det["y"], det["x"] = det0["y"], det0["x"]
-    det["mxx"] = 0.15 + 0.2 * rng.rand(len(det))
-    det["myy"] = 0.15 + 0.2 * rng.rand(len(det))
-    for c in fit[2:]:
-        det[c] = rng.normal(0.0, 0.3, len(det))
-    sigma_psf = 0.3
-    cat = anacal.fpfs.process_image(
-        fpfs_config=anacal.fpfs.FpfsConfig(
-            sigma_shapelets1=0.52, adaptive_sigma=True, sigma_psf=sigma_psf
-        ),
-        mag_zero=30.0,
-        gal_array=gal + rng.normal(scale=0.37, size=gal.shape),
-        psf_array=psf,
-        pixel_scale=SCALE,
-        noise_variance=0.37**2,
-        noise_array=noise,
-        detection=det,
-    )
-    k = anacal.fpfs.ADAPTIVE_KERNEL
-    sig = cat[f"{k}_sigma"]
-    assert np.all(sig > sigma_psf)
-    factor = 4.0 * np.pi * (sig**2 - sigma_psf**2)
-    dfactor = 8.0 * np.pi * sig
-    m00, dm1 = cat[f"{k}_m00"], cat[f"{k}_dm00_dg1"]
-    np.testing.assert_allclose(cat[f"flux_{k}"], m00 * factor, rtol=1e-12)
-    np.testing.assert_allclose(
-        cat[f"dflux_{k}_dg1"],
-        dm1 * factor + m00 * dfactor * cat[f"{k}_dsigma_dg1"],
-        rtol=1e-12,
-    )
-
-
 def test_sigma_psf_errors():
     with pytest.raises(ValueError, match="sigma_psf"):
         anacal.fpfs.m00_to_flux(1.0, 0.5, 0.5)
@@ -240,12 +195,6 @@ def test_sigma_psf_errors():
         _process(
             img, _delta(), _det_centre(),
             sigma_shapelets1=0.7, sigma_shapelets2=0.45, sigma_psf=0.5,
-        )
-    with pytest.raises(ValueError, match="sigma_psf"):
-        _process(
-            img, _delta(), _det_centre(),
-            sigma_shapelets1=0.7, adaptive_sigma=True,
-            adaptive_sigma_floor=0.45, sigma_psf=0.5,
         )
 
 
@@ -331,9 +280,8 @@ def test_flux_gauss_kernels_match_fixed_kernels(mode, with_noise):
 
 
 def test_flux_gauss_with_other_kernels_and_prefix():
-    """The extras ride only in the fpfs1 pass: fpfs2 and the adaptive
-    kernels carry none, the band prefix applies to them too, and an
-    adaptive run leaves them unchanged."""
+    """The extras ride only in the fpfs1 pass: fpfs2 carries none, and
+    the band prefix applies to them too."""
     cfg = anacal.fpfs.FpfsConfig(
         sigma_shapelets1=0.53, sigma_shapelets2=0.6, flux_gauss_sigmas=(0.7,)
     )

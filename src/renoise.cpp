@@ -189,7 +189,8 @@ pyExportRenoise(py::module_& m) {
         "sum |h|^2 S^d_total / sum |h|^2 S^d_0 for a Gaussian h of the "
         "given sigma [arcsec]: the ratio of the renoised noise variance "
         "to the white-noise one (2 for white noise in the rotate mode)",
-        py::arg("kernels"), py::arg("sigma_arcsec")
+        py::arg("kernels"), py::arg("sigma_arcsec"),
+        py::arg("size_power") = -1
     );
 
     py::class_<Setup>(rn, "Setup")

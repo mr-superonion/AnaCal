@@ -283,6 +283,7 @@ public:
         const std::optional<py::array_t<pixel_t>>& noise2_array=std::nullopt,
         const std::optional<std::vector<double>>& weights=std::nullopt,
         const std::optional<double>& variance_meas=std::nullopt,
+        const std::optional<SizeNoise>& size_noise=std::nullopt,
         const std::optional<double>& n_mask_base_max=std::nullopt,
         const std::vector<renoise::RenoiseKernels>* rks=nullptr
     ) {
@@ -302,6 +303,7 @@ public:
             noise2_array,
             weights,
             variance_meas,
+            size_noise,
             n_mask_base_max,
             rks
         );
@@ -466,6 +468,10 @@ public:
             const std::vector<renoise::RenoiseKernels>* rks_ptr = nullptr;
             std::vector<double> variance_det = variance_use;
             std::vector<double> variance_meas = variance_use;
+            // the same for the moments of the FPFS size ratio
+            std::array<std::vector<double>, 3> variance_size = {
+                variance_use, variance_use, variance_use
+            };
             if (use_spectra) {
                 rks = renoise::make_cell_kernels(
                     *renoise, psf, klim_pix / cell.scale
@@ -486,6 +492,12 @@ public:
                     variance_meas[b] = variance_in[b] * renoise::variance_factor(
                         rks[b], this->sigma_arcsec
                     );
+                    for (int p = 0; p < 3; ++p) {
+                        variance_size[p][b] = variance_in[b]
+                            * renoise::variance_factor(
+                                rks[b], this->sigma_arcsec, p
+                            );
+                    }
                 }
             }
             const std::vector<double> w = cell_weights(psf, cell, variance_det);
@@ -545,6 +557,10 @@ public:
                     variance_meas,
                     w
                 );
+                const SizeNoise size_noise = !do_fpfs ? SizeNoise{}
+                    : coadd_size_noise(
+                        cell.scale, this->sigma_arcsec, psf, variance_size, w
+                    );
                 measure_cell(
                     rows,
                     img_array,
@@ -555,6 +571,7 @@ public:
                     noise2_array,
                     w,
                     var_meas,
+                    size_noise,
                     n_mask_base_max,
                     rks_ptr
                 );

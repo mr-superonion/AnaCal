@@ -1,3 +1,4 @@
+
 import anacal
 import numpy as np
 import pytest
@@ -100,10 +101,10 @@ def test_shear_estimation(seed):
     return
 
 
-def _fit_catalog(gal_array, psf_array, coords, scale, sigma_shapelets):
-    """The detector's Gaussian fit at the given centres (force_center):
-    the intrinsic covariance and its shear response, which set the
-    adaptive kernel's size."""
+def _detect(gal_array, psf_array, coords, scale, sigma_shapelets):
+    """The detection stage at the given centres (force_center): the
+    galaxy size of its FPFS moments and of its Gaussian fit, with their
+    shear responses."""
     nrot = len(coords)
     x1 = np.array([c[1] for c in coords], dtype=np.float64) * scale
     x2 = np.array([c[0] for c in coords], dtype=np.float64) * scale
@@ -131,55 +132,61 @@ def _fit_catalog(gal_array, psf_array, coords, scale, sigma_shapelets):
     )
     assert len(cat) == nrot
     cat = cat[np.argsort(cat["x1_det"])]
+    names = [
+        c for v in anacal.fpfs.KERNEL_SIZE_COLUMNS.values() for c in v
+    ]
     out = np.zeros(
-        nrot,
-        dtype=[("y", "f8"), ("x", "f8")]
-        + [(c, "f8") for c in anacal.fpfs.ADAPTIVE_FIT_COLUMNS],
+        nrot, dtype=[("y", "f8"), ("x", "f8")] + [(c, "f8") for c in names],
     )
     out["y"] = cat["x2_det"] / scale
     out["x"] = cat["x1_det"] / scale
-    for c in anacal.fpfs.ADAPTIVE_FIT_COLUMNS:
+    for c in names:
         out[c] = cat[c]
     return out
 
 
+@pytest.mark.parametrize("size_from", ["fpfs", "model"])
 @pytest.mark.parametrize("seed", [12, 23, 42])
-def test_shear_estimation_adaptive(seed):
-    """The ring test on the adaptive kernels afpfs1 and afpfs2 (kernel
-    ratio 1.5): the same 12 rotated copies, each measured with its own
-    kernel size from the Gaussian fit.  The size changes with the
-    shear, and only with that term in the response does the estimator
-    meet the fixed kernel's accuracy."""
+def test_shear_estimation_galaxy_size(seed, size_from):
+    """The ring test with the kernel sized per galaxy by the detection
+    stage: 12 rotated copies, each measured at its own width, in the
+    detection band and in a second band at another flux level.  The
+    width changes with the shear, and only with that term in the
+    response does the estimator meet the fixed kernel's accuracy."""
     scale, rcut, g1 = 0.2, 32, -0.02
     sigma_shapelets = 0.53
     gal_array, psf_array, coords = simulate_gal_psf(
         scale, seed, rcut, "g1", 12
     )
-    det = _fit_catalog(gal_array, psf_array, coords, scale, sigma_shapelets)
-    cfg = anacal.fpfs.FpfsConfig(
-        sigma_shapelets1=sigma_shapelets, adaptive_sigma=True,
-        adaptive_fpfs_kernel_ratio=1.5, shape_order=4, c0=4.0,
-    )
-    kw = dict(
-        fpfs_config=cfg, mag_zero=mag_zero, gal_array=gal_array,
-        psf_array=psf_array, pixel_scale=scale, noise_variance=1e-4,
-    )
-    out = anacal.fpfs.process_image(detection=det, **kw)
-    # Without the size's shear response the ring test must fail
+    det = _detect(gal_array, psf_array, coords, scale, sigma_shapelets)
     det0 = det.copy()
-    for c in ("dmxx_dg1", "dmxx_dg2", "dmyy_dg1", "dmyy_dg2"):
-        det0[c] = 0.0
-    out0 = anacal.fpfs.process_image(detection=det0, **kw)
-    assert np.all(out["afpfs2_sigma"] > out["afpfs1_sigma"])
-    for k in ("afpfs1", "afpfs2"):
-        assert np.all(out[f"{k}_sigma"] > sigma_shapelets)
-        assert np.any(out[f"{k}_dsigma_dg1"] != 0.0)
+    for c in anacal.fpfs.KERNEL_SIZE_COLUMNS[size_from]:
+        if c.endswith(("_dg1", "_dg2")):
+            det0[c] = 0.0
+    cfg = anacal.fpfs.FpfsConfig(
+        sigma_shapelets1=sigma_shapelets, shape_order=4, c0=4.0,
+        kernel_size_from=size_from,
+    )
+    for amp in (1.0, 0.6):
+        kw = dict(
+            fpfs_config=cfg, mag_zero=mag_zero, gal_array=amp * gal_array,
+            psf_array=psf_array, pixel_scale=scale, noise_variance=1e-4,
+        )
+        cat = anacal.fpfs.process_image(detection=det, **kw)
+        assert np.all(cat["fpfs1_sigma"] > sigma_shapelets)
+        assert np.any(cat["fpfs1_dsigma_dg1"] != 0.0)
         # The 2nd and 4th order shear estimators
-        g1_e = np.average(out[f"{k}_e1"]) / np.average(out[f"{k}_de1_dg1"])
-        g1_q = np.average(out[f"{k}_q1"]) / np.average(out[f"{k}_dq1_dg1"])
-        assert np.abs(g1_e - g1) < 3e-5, k
-        assert np.abs(g1_q - g1) < 3e-5, k
-        assert np.all(out0[f"{k}_dsigma_dg1"] == 0.0)
-        g1_0 = np.average(out0[f"{k}_e1"]) / np.average(out0[f"{k}_de1_dg1"])
-        assert np.abs(g1_0 - g1) > 3e-5, k
+        g1_e = np.average(cat["fpfs1_e1"]) / np.average(cat["fpfs1_de1_dg1"])
+        g1_q = np.average(cat["fpfs1_q1"]) / np.average(cat["fpfs1_dq1_dg1"])
+        g2_e = np.average(cat["fpfs1_e2"]) / np.average(cat["fpfs1_de2_dg2"])
+        assert np.abs(g1_e - g1) < 3e-5
+        assert np.abs(g1_q - g1) < 3e-5
+        assert np.abs(g2_e) < 3e-5
+        # Without the width's shear response the ring test must fail
+        cat0 = anacal.fpfs.process_image(detection=det0, **kw)
+        assert np.all(cat0["fpfs1_dsigma_dg1"] == 0.0)
+        g1_0 = np.average(cat0["fpfs1_e1"]) / np.average(
+            cat0["fpfs1_de1_dg1"]
+        )
+        assert np.abs(g1_0 - g1) > 3e-5
     return

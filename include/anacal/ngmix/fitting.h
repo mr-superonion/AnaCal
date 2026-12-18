@@ -233,11 +233,58 @@ public:
         return std::max(mad * mad / variance, 1.0);
     };
 
+    // The intrinsic variance per axis u = sigma_g^2 [arcsec^2] of the
+    // galaxy from its FPFS moments.  The re-smoothing and the window are
+    // both Gaussians of width sigma, so m0 and m2 are those of one
+    // shapelet kernel of variance t = 2 sigma^2 on the PSF-free image:
+    // m0 = m00, m2 = m00 + m20.  A circular Gaussian galaxy has
+    // m20 / m00 = (u - t) / (u + t), hence
+    //     u = t m2 / (2 m0 - m2) = N / D .
+    // With noise u = N D / (D^2 + V_D), V_D the noise variance of D: a
+    // ratio without signal goes smoothly to zero.  A qnumber, so the
+    // shear response comes with it.  It can be slightly negative; bounds
+    // are applied where the size is used.
+    inline math::qnumber
+    fpfs_size2(
+        const math::qnumber & m0, const math::qnumber & m2, double var_size
+    ) const {
+        const math::qnumber num = m2 * (2.0 * this->sigma2);
+        const math::qnumber den = m0 * 2.0 - m2;
+        const math::qnumber q = den * den + var_size;
+        if (!(q.v > 0.0)) return math::qnumber(0.0);
+        return num * den / q;
+    };
+
+    // Uncertainty of fpfs_size2 from the noise covariance of m0 and
+    // D = 2 m0 - m2, propagated to first order through the ratio
+    // u = t (2 m0 D - D^2) / (D^2 + V_D), t = 2 sigma^2, at the source's
+    // own moments; a qnumber, so its shear response comes with it.
+    inline math::qnumber
+    fpfs_size2_err(
+        const math::qnumber & m0, const math::qnumber & m2,
+        const math::qnumber & size2, const SizeNoise & noise
+    ) const {
+        const double t = 2.0 * this->sigma2;
+        const math::qnumber den = m0 * 2.0 - m2;
+        const math::qnumber q = den * den + noise[2];
+        if (!(q.v > 0.0)) return math::qnumber(0.0);
+        const math::qnumber du_dm0 = den * (2.0 * t) / q;
+        const math::qnumber du_dden =
+            ((m0 - den) * (2.0 * t) - size2 * den * 2.0) / q;
+        const math::qnumber var = du_dm0 * du_dm0 * noise[0]
+            + du_dm0 * du_dden * (2.0 * noise[1])
+            + du_dden * du_dden * noise[2];
+        // no noise: no error and no response
+        if (!(var.v > 0.0)) return math::qnumber(0.0);
+        return math::sqrt(var);
+    };
+
     inline void
     measure_fpfs(
         const std::vector<math::qnumber> & data,
         table::galNumber & src,
-        const geometry::cell & cell
+        const geometry::cell & cell,
+        const SizeNoise & size_noise
     ) const {
         ngmix::NgmixGaussian & model = src.model;
         int r = static_cast<int>(this->sigma_arcsec * 8 / cell.scale);
@@ -281,6 +328,12 @@ public:
         }
         src.fpfs_m0 = m0 * this->ffac;
         src.fpfs_m2 = (mxx + myy - m0 * this->sigma2) * this->ffac3;
+        src.fpfs_size2 = this->fpfs_size2(
+            src.fpfs_m0, src.fpfs_m2, size_noise[2]
+        );
+        src.fpfs_size2_err = this->fpfs_size2_err(
+            src.fpfs_m0, src.fpfs_m2, src.fpfs_size2, size_noise
+        );
         {
             math::qnumber denom = (src.fpfs_m0 + this->fpfs_c0);
             src.fpfs_e1 = (mxx - myy) * this->ffac2 / denom;
@@ -383,6 +436,9 @@ public:
         const std::optional<py::array_t<pixel_t>>& noise2_array=std::nullopt,
         const std::optional<std::vector<double>>& weights=std::nullopt,
         const std::optional<double>& variance_meas_opt=std::nullopt,
+        // noise covariance of the moments of the FPFS size ratio (see
+        // fpfs_size2 and fpfs_size2_err)
+        const std::optional<SizeNoise>& size_noise_opt=std::nullopt,
         const std::optional<double>& n_mask_base_max=std::nullopt,
         // Option-2 renoising kernels, one per band (null: Option 1)
         const std::vector<renoise::RenoiseKernels>* rks=nullptr
@@ -567,6 +623,13 @@ public:
             }
         }
 
+        // noise covariance of the size ratio's moments
+        const SizeNoise size_noise = !this->do_fpfs ? SizeNoise{}
+            : size_noise_opt.has_value() ? *size_noise_opt
+            : coadd_size_noise(
+                cell.scale, this->sigma_arcsec, psf_array,
+                {variance, variance, variance}, w
+            );
         for (std::size_t i=0; i<ng; ++i) {
             table::galNumber & src = catalog[i];
             if (src.n_mask_base > mvmax) continue;
@@ -576,7 +639,7 @@ public:
             // to multiply into it here has been removed.
             if (this->do_fpfs) {
                 this->measure_fpfs(
-                    data, src, cell
+                    data, src, cell, size_noise
                 );
             }
         }
@@ -626,6 +689,7 @@ public:
             variance_vec,
             bb,
             noise_array,
+            std::nullopt,
             std::nullopt,
             std::nullopt,
             std::nullopt,

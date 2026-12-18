@@ -278,7 +278,7 @@ inline double m00_to_flux(
     );
 }
 
-// d(flux factor) / d(sigma_shapelets): the adaptive kernel's size
+// d(flux factor) / d(sigma_shapelets): a per-source kernel size
 // changes with shear, so the factor's own derivative enters the flux
 // response.  For the symmetric split the window follows the kernel
 // (factor 2 pi sigma^2 -> 4 pi sigma), for a fixed sigma_psf only the

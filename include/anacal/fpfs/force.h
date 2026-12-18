@@ -19,7 +19,7 @@ namespace anacal {
     // One finished catalog row for a single shapelet kernel: the
     // FpfsShape fields, then the columns the Python assembly used to
     // append (m00_err and the shapelet flux family: flux, dflux_dg,
-    // flux_err, s2n, ds2n_dg), in the same order.  Kept a flat
+    // flux_err, dflux_err_dg, s2n, ds2n_dg), in the same order.  Kept a flat
     // all-double standard-layout struct so the FpfsShape prefix can be
     // filled with one memcpy and the numpy dtype is a plain packed f8
     // record.  The layout is the same for both shape orders (see
@@ -61,6 +61,8 @@ namespace anacal {
         double dflux_dg1;
         double dflux_dg2;
         double flux_err;
+        double dflux_err_dg1;
+        double dflux_err_dg2;
         double s2n;
         double ds2n_dg1;
         double ds2n_dg2;
@@ -231,18 +233,18 @@ namespace anacal {
         return;
     };
 
-    // One finished row of the ADAPTIVE kernel ("afpfs"): the FpfsCatRow
-    // fields, then the per-source kernel size and its shear response.
-    struct AfpfsCatRow {
+    // One finished row of the per-source-size kernel: the FpfsCatRow
+    // fields, then the source's kernel size and its shear response.
+    struct DirectCatRow {
         FpfsCatRow base;
         double sigma;
         double dsigma_dg1;
         double dsigma_dg2;
     };
     static_assert(
-        std::is_standard_layout<AfpfsCatRow>::value &&
-        offsetof(AfpfsCatRow, sigma) == sizeof(FpfsCatRow),
-        "AfpfsCatRow must start with the FpfsCatRow fields"
+        std::is_standard_layout<DirectCatRow>::value &&
+        offsetof(DirectCatRow, sigma) == sizeof(FpfsCatRow),
+        "DirectCatRow must start with the FpfsCatRow fields"
     );
 
     // Extra flux-only kernels ("flux_gauss") measured in the SAME pass
@@ -270,48 +272,193 @@ namespace anacal {
     inline constexpr int flux_kernels_max = 4;
     using FluxFilter = py::array_t<std::complex<double>, py::array::c_style>;
 
-    // Per-source kernel sizes of the adaptive measurement, on a grid of
-    // kernel sizes uniform in log sigma.  The shapelet basis is
-    // tabulated at the nodes, ``table`` (n_nodes, nky, nkx, ncol); a
-    // source is measured with the four nodes around its size and its
-    // modes are the Catmull-Rom cubic through them (C1 in sigma, so the
-    // size derivative has no jumps where a node is crossed).  That
-    // derivative is the slope of the interpolant, so the shear response
-    // through dsigma/dg is exactly the derivative of the estimator that
-    // is evaluated.  Sizes must lie in [grid[1], grid[n_nodes - 2]].
-    inline constexpr int adaptive_nst = 4;
-    struct AdaptiveKernel {
-        const std::complex<double>* table;
-        int n_nodes;             // >= 4
-        const double* grid;      // node sizes, increasing [arcsec]
-        const double* std_grid;  // std_m00 at the nodes
-        const double* sig;       // per-source kernel size [arcsec]
-        const double* dsig1;     // and its shear response
-        const double* dsig2;
-    };
-
-    // Catmull-Rom weights on [0, 1] for the nodes (k-1, k, k+1, k+2)
-    // around the interval [k, k+1], and their t-derivatives.
-    inline void
-    catmull_rom(double t, double* w, double* dw) {
-        const double t2 = t * t;
-        const double t3 = t2 * t;
-        w[0] = 0.5 * (-t + 2.0 * t2 - t3);
-        w[1] = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3);
-        w[2] = 0.5 * (t + 4.0 * t2 - 3.0 * t3);
-        w[3] = 0.5 * (-t2 + t3);
-        dw[0] = 0.5 * (-1.0 + 4.0 * t - 3.0 * t2);
-        dw[1] = 0.5 * (-10.0 * t + 9.0 * t2);
-        dw[2] = 0.5 * (1.0 + 8.0 * t - 9.0 * t2);
-        dw[3] = 0.5 * (-2.0 * t + 3.0 * t2);
-        return;
-    };
-
-    // Modes measured with one (interpolated) kernel and their derivative
-    // with respect to the kernel size (zero for a fixed kernel).
+    // Modes measured with one kernel and their derivative with respect
+    // to the kernel size (zero for a fixed kernel).
     struct ModesDs {
         FpfsShapelets v;
         FpfsShapelets ds;
+    };
+
+    // ------------------------------------------------------------------
+    // Per-source kernel (sigma^2 = 2 sigma_PSF^2 + sigma_g^2, see
+    // anacal.fpfs.kernel_sigma): the shapelet basis is EVALUATED at the
+    // source's own width, with its analytic derivative along
+    // t = sigma^2 on the same Fourier support -- no table of widths, no
+    // interpolation.
+    //
+    // With x = k^2 t (k in 1 / arcsec) and g = exp(-x / 2) / npix^2
+    // inside the cutoff, the modes are (compute_shapelet_modes)
+    //   m00 = g                         m20 = (1 - x) g
+    //   m22 = -(x / sqrt2) g e^{2i phi} m40 = (1 - 2x + x^2 / 2) g
+    //   m42 = -(3 - x) x g e^{2i phi} / sqrt6
+    //   m44 = x^2 g e^{4i phi} / sqrt24
+    //   m60 = (1 - 3x + 3x^2/2 - x^3/6) g
+    //   m64 = (5 - x) x^2 g e^{4i phi} / sqrt120
+    // (c = real part, s = imaginary part), and for a radial factor
+    // p(x) exp(-x / 2) the derivative along t at fixed k is
+    //   (x / t) (p'(x) - p(x) / 2) exp(-x / 2) .
+    // ------------------------------------------------------------------
+    struct DirectGrid {
+        int nky;
+        int nkx;
+        double norm;                 // 1 / npix^2
+        std::vector<double> r2;      // k^2, pixel-frequency units
+        std::vector<double> c2, s2, c4, s4;   // cos / sin of 2 phi, 4 phi
+        std::vector<unsigned char> inside;
+
+        DirectGrid(int npix, double kmax_pix)
+            : nky(npix), nkx(npix / 2 + 1),
+              norm(1.0 / (static_cast<double>(npix) * npix))
+        {
+            const std::vector<double> xfreq = detail::make_rfftfreq(npix);
+            const std::vector<double> yfreq = detail::make_fftfreq(npix);
+            const std::size_t nf = static_cast<std::size_t>(nky) * nkx;
+            r2.resize(nf);
+            c2.resize(nf);
+            s2.resize(nf);
+            c4.resize(nf);
+            s4.resize(nf);
+            inside.resize(nf);
+            const double kmax2 = kmax_pix * kmax_pix;
+            for (int j = 0; j < nky; ++j) {
+                const double ky = yfreq[j];
+                for (int i = 0; i < nkx; ++i) {
+                    const double kx = xfreq[i];
+                    const std::size_t idx =
+                        static_cast<std::size_t>(j) * nkx + i;
+                    const double rr = kx * kx + ky * ky;
+                    r2[idx] = rr;
+                    inside[idx] = (rr <= kmax2) ? 1 : 0;
+                    double c = 0.0, sn = 0.0;
+                    if (rr > 0.0) {
+                        const double inv_r = 1.0 / std::sqrt(rr);
+                        c = kx * inv_r;
+                        sn = ky * inv_r;
+                    }
+                    c2[idx] = c * c - sn * sn;
+                    s2[idx] = 2.0 * c * sn;
+                    c4[idx] = c2[idx] * c2[idx] - s2[idx] * s2[idx];
+                    s4[idx] = 2.0 * c2[idx] * s2[idx];
+                }
+            }
+        };
+    };
+
+    // The basis at width ``sigma`` [arcsec] and its derivative along
+    // t = sigma^2: ``out`` is (nky, nkx, 2 ncol) contiguous, the ncol
+    // modes (field order of FpfsShapelets) then their ncol derivatives.
+    inline void
+    direct_shapelet_stack(
+        const DirectGrid& g,
+        int ncol,
+        double scale,
+        double sigma,
+        std::vector<std::complex<double>>& out
+    ) {
+        if ((ncol != 9) && (ncol != 12)) {
+            throw std::runtime_error(
+                "FPFS Error: expected the 9-mode or 12-mode shapelet basis."
+            );
+        }
+        const std::size_t nf = static_cast<std::size_t>(g.nky) * g.nkx;
+        const std::size_t nc2 = 2 * static_cast<std::size_t>(ncol);
+        out.resize(nf * nc2);
+        const double t = sigma * sigma;
+        const double xfac = t / (scale * scale);
+        const double isq2 = 1.0 / std::sqrt(2.0);
+        const double isq6 = 1.0 / std::sqrt(6.0);
+        const double isq24 = 1.0 / std::sqrt(24.0);
+        const double isq120 = 1.0 / std::sqrt(120.0);
+        double v[12], d[12];
+        for (std::size_t idx = 0; idx < nf; ++idx) {
+            std::complex<double>* o = out.data() + idx * nc2;
+            if (!g.inside[idx]) {
+                for (std::size_t c = 0; c < nc2; ++c) {
+                    o[c] = 0.0;
+                }
+                continue;
+            }
+            const double x = g.r2[idx] * xfac;
+            const double gg = std::exp(-0.5 * x) * g.norm;
+            // derivative prefactor (x / t) exp(-x / 2) / npix^2
+            const double gd = gg * x / t;
+            const double x2 = x * x;
+            const double x3 = x2 * x;
+            const double c2 = g.c2[idx], s2 = g.s2[idx];
+            const double c4 = g.c4[idx], s4 = g.s4[idx];
+            // radial parts p and (p' - p / 2)
+            const double p22 = -x * isq2;
+            const double q22 = (x - 2.0) * 0.5 * isq2;
+            const double p42 = -(3.0 - x) * x * isq6;
+            const double q42 = (-3.0 + 3.5 * x - 0.5 * x2) * isq6;
+            const double p44 = x2 * isq24;
+            const double q44 = (2.0 * x - 0.5 * x2) * isq24;
+            v[0] = gg;
+            d[0] = -0.5 * gd;
+            v[1] = (1.0 - x) * gg;
+            d[1] = 0.5 * (x - 3.0) * gd;
+            v[2] = p22 * c2 * gg;
+            d[2] = q22 * c2 * gd;
+            v[3] = p22 * s2 * gg;
+            d[3] = q22 * s2 * gd;
+            v[4] = (1.0 - 2.0 * x + 0.5 * x2) * gg;
+            d[4] = (-2.5 + 2.0 * x - 0.25 * x2) * gd;
+            v[5] = p42 * c2 * gg;
+            d[5] = q42 * c2 * gd;
+            v[6] = p42 * s2 * gg;
+            d[6] = q42 * s2 * gd;
+            v[7] = p44 * c4 * gg;
+            d[7] = q44 * c4 * gd;
+            v[8] = p44 * s4 * gg;
+            d[8] = q44 * s4 * gd;
+            if (ncol == 12) {
+                const double p64 = (5.0 - x) * x2 * isq120;
+                const double q64 = (10.0 * x - 5.5 * x2 + 0.5 * x3) * isq120;
+                v[9] = (1.0 - 3.0 * x + 1.5 * x2 - x3 / 6.0) * gg;
+                d[9] = (-3.5 + 4.5 * x - 1.25 * x2 + x3 / 12.0) * gd;
+                v[10] = p64 * c4 * gg;
+                d[10] = q64 * c4 * gd;
+                v[11] = p64 * s4 * gg;
+                d[11] = q64 * s4 * gd;
+            }
+            for (int c = 0; c < ncol; ++c) {
+                o[c] = v[c];
+                o[ncol + c] = d[c];
+            }
+        }
+        return;
+    };
+
+    // The basis and its t-derivative as a numpy array (nky, nkx,
+    // 2 ncol), for tests and for the Python noise sums.
+    inline py::array_t<std::complex<double>>
+    direct_shapelets(
+        int npix, int ncol, double scale, double sigma, double kmax_pix
+    ) {
+        const DirectGrid g(npix, kmax_pix);
+        std::vector<std::complex<double>> buf;
+        direct_shapelet_stack(g, ncol, scale, sigma, buf);
+        py::array_t<std::complex<double>> out({g.nky, g.nkx, 2 * ncol});
+        std::copy(buf.begin(), buf.end(), out.mutable_data());
+        return out;
+    };
+
+    // The per-source kernel sizes of the direct measurement and what
+    // its flux uncertainty needs.
+    struct DirectKernel {
+        int ncol;
+        const double* sig;      // per-source kernel size [arcsec]
+        const double* dsig1;    // and its shear response
+        const double* dsig2;
+        // uncertainty of the kernel's sigma^2 [arcsec^2] and its shear
+        // response; null: the size's noise is not known
+        const double* serr;
+        const double* dserr1;
+        const double* dserr2;
+        // total deconvolved noise power times the real-FFT half-plane
+        // weights, (nky, nkx); the variance of a mode with kernel K is
+        // sum(weight K^2) / scale^4
+        const double* weight;
     };
 
     class ForceTask {
@@ -413,7 +560,7 @@ namespace anacal {
                 );
             }
             return this->run(
-                &filter_image, nullptr,
+                &filter_image,
                 gal_array, psf_array, det, std_m00, out_dtype,
                 noise_array, noise2_array, n_mask_base, n_mask_base_max,
                 psf_model, psf_offset_x, psf_offset_y, renoise,
@@ -422,30 +569,44 @@ namespace anacal {
             );
         };
 
-        // Adaptive kernel ("afpfs"): every source is measured with its
-        // own kernel size ``sigma`` (with shear response dsigma_dg),
-        // interpolated (Catmull-Rom cubic in log sigma) on the
-        // tabulated basis ``filter_table`` (n_nodes, nky, nkx, ncol)
-        // over the node sizes ``sigma_grid`` (uniform in log);
-        // ``std_m00_grid`` is the mode-noise scalar at the nodes.  The
-        // output rows are AfpfsCatRow (the FpfsCatRow fields, then
-        // sigma, dsigma_dg1, dsigma_dg2); see adaptive_catalog_columns.
-        // Sizes outside [grid[1], grid[n_nodes - 2]] are measured at
-        // that bound (the Python side keeps them inside with smooth
-        // clamps).
+        // Direct kernel: every source is measured with its own kernel
+        // size ``sigma`` (shear response dsigma_dg), the basis being
+        // evaluated at that size with its analytic size derivative (see
+        // direct_shapelet_stack) -- no table, no interpolation.  The
+        // rows are DirectCatRow.  A source whose ``sigma`` is not a
+        // positive finite number is skipped (zero-filled row).
+        //
+        // The flux is F = A(t) m00 with t = sigma^2 and
+        // A = 4 pi (t - sigma_psf^2) (m00_to_flux at the task's
+        // sigma_psf).  Its variance is that at the given size plus that
+        // of the size,
+        //   A^2 G + (dF/dt)^2 sigma2_err^2 ,
+        //   G = sum(W K00(sigma)^2) / scale^4 ,   W = ``noise_weight`` ,
+        //   dF/dt = 4 pi [m00 - (t - sigma_psf^2) (m00 - m20) / (2 t)] ,
+        // without the covariance of the two, which vanishes for a
+        // Gaussian galaxy and PSF in white noise.  The shear responses of
+        // flux, flux_err and s2n carry the size's response.  Without
+        // ``sigma2_err`` the second term is left out and dflux_err_dg is
+        // set to zero; s2n keeps its exact response.
+        //
+        // The extra flux-only kernels (see process_image) are fixed and
+        // ride along.
         py::array
-        process_image_adaptive(
+        process_image_direct(
             const py::array_t<pixel_t>& gal_array,
             const py::array_t<double>& psf_array,
-            const py::array_t<std::complex<double>, py::array::c_style>&
-                filter_table,
-            const py::array_t<double, py::array::c_style>& sigma_grid,
-            const py::array_t<double, py::array::c_style>& std_m00_grid,
+            int ncol,
             const py::array_t<double, py::array::c_style>& sigma,
             const py::array_t<double, py::array::c_style>& dsigma_dg1,
             const py::array_t<double, py::array::c_style>& dsigma_dg2,
             const py::array_t<Position>& det,
             const py::object& out_dtype,
+            const py::array_t<double, py::array::c_style>& noise_weight,
+            // (3, nrow): the uncertainty of sigma^2 [arcsec^2] and its
+            // responses to g1 and g2
+            const std::optional<
+                py::array_t<double, py::array::c_style>
+            >& sigma2_err=std::nullopt,
             const std::optional<py::array_t<pixel_t>>& noise_array=std::nullopt,
             const std::optional<py::array_t<pixel_t>>& noise2_array=std::nullopt,
             const std::optional<
@@ -456,30 +617,18 @@ namespace anacal {
             double psf_offset_x=0.0,
             double psf_offset_y=0.0,
             const renoise::Setup* renoise=nullptr,
-            // per-source PSF correction, as in process_image
+            const std::vector<FluxFilter>& flux_filters = {},
+            const std::vector<double>& flux_std_m00 = {},
+            const std::vector<double>& flux_sigmas = {},
+            double flux_sigma_psf = -1.0,
             const std::optional<
                 py::array_t<double, py::array::c_style>
             >& psf_delta=std::nullopt
         ) {
-            if (filter_table.ndim() != 4) {
+            if ((ncol != 9) && (ncol != 12)) {
                 throw std::runtime_error(
-                    "FPFS Error: filter_table must be "
-                    "(n_nodes, nky, nkx, ncol)."
-                );
-            }
-            const int n_nodes = static_cast<int>(filter_table.shape(0));
-            if (n_nodes < adaptive_nst) {
-                throw std::runtime_error(
-                    "FPFS Error: filter_table needs at least four nodes."
-                );
-            }
-            if ((sigma_grid.ndim() != 1) ||
-                (sigma_grid.shape(0) != n_nodes) ||
-                (std_m00_grid.ndim() != 1) ||
-                (std_m00_grid.shape(0) != n_nodes)) {
-                throw std::runtime_error(
-                    "FPFS Error: sigma_grid and std_m00_grid must hold "
-                    "one value per node."
+                    "FPFS Error: expected the 9-mode (through m44) or "
+                    "12-mode (through m64) shapelet basis."
                 );
             }
             const ssize_t nrow = det.shape(0);
@@ -491,41 +640,48 @@ namespace anacal {
                     "one value per source."
                 );
             }
-            const double* grid = sigma_grid.data();
-            for (int i = 0; i + 1 < n_nodes; ++i) {
-                if (!(grid[i + 1] > grid[i])) {
-                    throw std::runtime_error(
-                        "FPFS Error: sigma_grid must increase strictly."
-                    );
-                }
-            }
-            if ((grid[0] <= 0) || (grid[n_nodes - 1] > 5.0)) {
+            if ((noise_weight.ndim() != 2) ||
+                (noise_weight.shape(0) != npix) ||
+                (noise_weight.shape(1) != npix / 2 + 1)) {
                 throw std::runtime_error(
-                    "FPFS Error: sigma_grid must lie in (0, 5] arcsec."
+                    "FPFS Error: noise_weight must be (npix, npix / 2 + 1)."
                 );
             }
-            AdaptiveKernel ad{
-                filter_table.data(), n_nodes, grid, std_m00_grid.data(),
-                sigma.data(), dsigma_dg1.data(), dsigma_dg2.data()
+            const double* serr = nullptr;
+            if (sigma2_err.has_value()) {
+                if ((sigma2_err->ndim() != 2) ||
+                    (sigma2_err->shape(0) != 3) ||
+                    (sigma2_err->shape(1) != nrow)) {
+                    throw std::runtime_error(
+                        "FPFS Error: sigma2_err must be (3, number of "
+                        "sources)."
+                    );
+                }
+                serr = sigma2_err->data();
+            }
+            DirectKernel dk{
+                ncol, sigma.data(), dsigma_dg1.data(), dsigma_dg2.data(),
+                serr, serr ? serr + nrow : nullptr,
+                serr ? serr + 2 * nrow : nullptr,
+                noise_weight.data()
             };
             return this->run(
-                &filter_table, &ad,
+                nullptr,
                 gal_array, psf_array, det, 0.0, out_dtype,
                 noise_array, noise2_array, n_mask_base, n_mask_base_max,
                 psf_model, psf_offset_x, psf_offset_y, renoise,
-                {}, {}, {}, -1.0,
-                psf_delta
+                flux_filters, flux_std_m00, flux_sigmas, flux_sigma_psf,
+                psf_delta, &dk
             );
         };
 
     private:
-        // The measurement proper, shared by the fixed and the adaptive
-        // kernel.  ``filt`` is the basis array: (nky, nkx, ncol) for a
-        // fixed kernel, (n_nodes, nky, nkx, ncol) with ``ad`` set.
+        // The measurement proper, shared by the fixed and the per-source
+        // kernel.  ``filt`` is the (nky, nkx, ncol) basis of the fixed
+        // kernel, null with ``dk`` set.
         py::array
         run(
             const py::array* filt,
-            const AdaptiveKernel* ad,
             const py::array_t<pixel_t>& gal_array,
             const py::array_t<double>& psf_array,
             const py::array_t<Position>& det,
@@ -547,9 +703,11 @@ namespace anacal {
             double flux_sigma_psf,
             const std::optional<
                 py::array_t<double, py::array::c_style>
-            >& psf_delta
+            >& psf_delta,
+            // per-source kernel (process_image_direct)
+            const DirectKernel* dk = nullptr
         ) {
-            const bool adaptive = (ad != nullptr);
+            const bool direct = (dk != nullptr);
             const int n_flux = static_cast<int>(flux_filters.size());
             if (n_flux > flux_kernels_max) {
                 throw std::runtime_error(
@@ -564,18 +722,15 @@ namespace anacal {
                     "must have one entry per extra flux kernel."
                 );
             }
-            if (adaptive && (n_flux > 0)) {
-                throw std::runtime_error(
-                    "FPFS Error: extra flux kernels go with a fixed kernel."
-                );
-            }
-            // nst stacks of ncol modes per source: the adaptive kernel
-            // measures the four nodes around the source's size
-            const int nst = adaptive ? adaptive_nst : 1;
-            const int d0 = adaptive ? 1 : 0;
-            const int nky = static_cast<int>(filt->shape(d0));
-            const int nkx = static_cast<int>(filt->shape(d0 + 1));
-            const int ncol = static_cast<int>(filt->shape(d0 + 2));
+            const int nky = direct ? npix
+                : static_cast<int>(filt->shape(0));
+            const int nkx = direct ? (npix / 2 + 1)
+                : static_cast<int>(filt->shape(1));
+            const int ncol = direct ? dk->ncol
+                : static_cast<int>(filt->shape(2));
+            // filter columns: the direct kernel carries every
+            // mode's size derivative next to the mode
+            const int ncol_f = direct ? 2 * ncol : ncol;
             if ((ncol != 9) && (ncol != 12)) {
                 throw std::runtime_error(
                     "FPFS Error: expected the 9-mode (through m44) or "
@@ -610,8 +765,6 @@ namespace anacal {
             }
             constexpr double qnan = std::numeric_limits<double>::quiet_NaN();
             const std::size_t nf = static_cast<std::size_t>(nky) * nkx;
-            // one stack of ncol filter columns
-            const std::size_t stack = nf * static_cast<std::size_t>(ncol);
             // Per-source PSFs come exclusively from ``psf_model``
             // (drawn natively inside the loop below); everything else
             // shares the single 2-D ``psf_array`` stamp.
@@ -659,7 +812,7 @@ namespace anacal {
                     "FPFS Error: n_mask_base must hold one value per source."
                 );
             }
-            if ((native_psf || adaptive) &&
+            if (!direct && native_psf &&
                 !(filt->flags() & py::array::c_style)) {
                 throw std::runtime_error(
                     "FPFS Error: filter image must be C-contiguous."
@@ -667,10 +820,10 @@ namespace anacal {
             }
 
             // The caller supplies the FINAL column names; only the packed
-            // all-f8 layout of FpfsCatRow / AfpfsCatRow is fixed here.
+            // all-f8 layout of FpfsCatRow / DirectCatRow is fixed here.
             const py::dtype dt = py::dtype::from_args(out_dtype);
-            const ssize_t base_size = adaptive
-                ? static_cast<ssize_t>(sizeof(AfpfsCatRow))
+            const ssize_t base_size = direct
+                ? static_cast<ssize_t>(sizeof(DirectCatRow))
                 : static_cast<ssize_t>(sizeof(FpfsCatRow));
             const ssize_t row_size = base_size
                 + static_cast<ssize_t>(n_flux) * sizeof(FluxFamily);
@@ -722,12 +875,12 @@ namespace anacal {
             // Option-2 combined filters [eta0, tau1, tau2] * fg and
             // rho * fg.  With a constant PSF and a fixed kernel they are
             // formed once, before the loop; with a native per-source PSF
-            // model or the adaptive kernel only this recombination with
+            // model or a per-source kernel only this recombination with
             // the per-source fg = chi / p runs inside the loop -- a
             // multiplication pass, no kernel construction (the kernels
             // are rk_cell, fixed per call).
-            std::vector<std::complex<double>> fimg_add[adaptive_nst];
-            std::vector<std::complex<double>> fimg_rho[adaptive_nst];
+            std::vector<std::complex<double>> fimg_add;
+            std::vector<std::complex<double>> fimg_rho;
             // the same for every extra flux kernel
             py::array_t<std::complex<double>> flux_fg[flux_kernels_max];
             py::array_t<std::complex<double>> flux_fn[flux_kernels_max];
@@ -757,27 +910,34 @@ namespace anacal {
             // ONE transform serves both -- draw_f() has already copied
             // the result out, so rotate90_f() can turn the buffer into
             // the rotated version in place.  (For a per-source PSF the
-            // filters are rebuilt inside the loop instead.)  With the
-            // adaptive kernel every interval's pair of stacks is
-            // deconvolved once, into fg_table / fn_table.
+            // filters are rebuilt inside the loop instead.)
             py::array_t<std::complex<double>> fimg_g;
             py::array_t<std::complex<double>> fimg_n;
-            std::vector<std::complex<double>> fg_table;
-            std::vector<std::complex<double>> fn_table;
-            const std::complex<double>* filt_ptr =
+            const std::complex<double>* filt_ptr = direct ? nullptr :
                 static_cast<const std::complex<double>*>(filt->data());
-            if (!native_psf && !adaptive) {
-                const py::array_t<std::complex<double>> filter_image =
-                    py::reinterpret_borrow<
-                        py::array_t<std::complex<double>>
-                    >(*filt);
+            // direct kernel: the constant PSF's transform (and its
+            // rotated copy) are kept; the per-source basis is deconvolved
+            // by them inside the loop
+            std::vector<std::complex<double>> parr_c;
+            std::vector<std::complex<double>> parr_nc;
+            std::optional<DirectGrid> dgrid;
+            if (direct) {
+                dgrid.emplace(npix, klim * scale);
+            }
+            if (!native_psf) {
                 img_obj.set_r(psf_array, false);
                 img_obj.fft();
                 const py::array_t<std::complex<double>> parr =
                     img_obj.draw_f();
-                fimg_g = deconvolve_filter(
-                    filter_image, parr, scale, klim
-                );
+                if (direct) {
+                    parr_c = img_obj.draw_f_vec();
+                } else {
+                    fimg_g = deconvolve_filter(
+                        py::reinterpret_borrow<
+                            py::array_t<std::complex<double>>
+                        >(*filt), parr, scale, klim
+                    );
+                }
                 for (int k = 0; k < n_flux; ++k) {
                     flux_fg[k] = deconvolve_filter(
                         flux_filters[k], parr, scale, klim
@@ -787,9 +947,15 @@ namespace anacal {
                     img_obj.rotate90_f();
                     const py::array_t<std::complex<double>> parr_n =
                         img_obj.draw_f();
-                    fimg_n = deconvolve_filter(
-                        filter_image, parr_n, scale, klim
-                    );
+                    if (direct) {
+                        parr_nc = img_obj.draw_f_vec();
+                    } else {
+                        fimg_n = deconvolve_filter(
+                            py::reinterpret_borrow<
+                                py::array_t<std::complex<double>>
+                            >(*filt), parr_n, scale, klim
+                        );
+                    }
                     for (int k = 0; k < n_flux; ++k) {
                         flux_fn[k] = deconvolve_filter(
                             flux_filters[k], parr_n, scale, klim
@@ -798,10 +964,12 @@ namespace anacal {
                 }
                 if (spectral) {
                     // the filler filter rho * fg acts on the eps'' stamp
-                    spectral_noise_filters(
-                        fimg_g.data(), nky, nkx, ncol, rk_cell,
-                        fimg_add[0], fimg_rho[0]
-                    );
+                    if (!direct) {
+                        spectral_noise_filters(
+                            fimg_g.data(), nky, nkx, ncol, rk_cell,
+                            fimg_add, fimg_rho
+                        );
+                    }
                     for (int k = 0; k < n_flux; ++k) {
                         spectral_noise_filters(
                             flux_fg[k].data(), nky, nkx, ncol, rk_cell,
@@ -809,48 +977,12 @@ namespace anacal {
                         );
                     }
                 }
-            } else if (!native_psf && adaptive) {
-                // every node's stack deconvolved once per call
-                img_obj.set_r(psf_array, false);
-                img_obj.fft();
-                const std::vector<std::complex<double>> parr =
-                    img_obj.draw_f_vec();
-                std::vector<std::complex<double>> parr_n;
-                if (has_noise && !spectral) {
-                    img_obj.rotate90_f();
-                    parr_n = img_obj.draw_f_vec();
-                }
-                std::vector<std::complex<double>> scratch;
-                const std::size_t nn = static_cast<std::size_t>(ad->n_nodes);
-                fg_table.resize(nn * stack);
-                if (has_noise && !spectral) {
-                    fn_table.resize(nn * stack);
-                }
-                for (std::size_t k = 0; k < nn; ++k) {
-                    const std::complex<double>* src = filt_ptr + k * stack;
-                    deconvolve_filter_into(
-                        src, parr, scale, klim, nky, nkx, ncol, scratch
-                    );
-                    std::copy(
-                        scratch.begin(), scratch.end(),
-                        fg_table.begin() + k * stack
-                    );
-                    if (has_noise && !spectral) {
-                        deconvolve_filter_into(
-                            src, parr_n, scale, klim, nky, nkx, ncol, scratch
-                        );
-                        std::copy(
-                            scratch.begin(), scratch.end(),
-                            fn_table.begin() + k * stack
-                        );
-                    }
-                }
             }
             const std::complex<double>* fg_ptr =
-                (native_psf || adaptive) ? nullptr : fimg_g.data();
+                (native_psf || direct) ? nullptr : fimg_g.data();
             const std::complex<double>* fn_ptr =
-                (!native_psf && !adaptive && has_noise) ? fimg_n.data()
-                                                        : nullptr;
+                (!native_psf && !direct && has_noise)
+                    ? fimg_n.data() : nullptr;
 
             auto det_r = det.unchecked<1>();
 
@@ -886,8 +1018,8 @@ namespace anacal {
                     n_mask_base.has_value() ? n_mask_base->data() : nullptr;
                 const float mvmax = do_mask_cut
                     ? static_cast<float>(*n_mask_base_max) : 0.0f;
-                std::vector<std::complex<double>> scratch_g[adaptive_nst];
-                std::vector<std::complex<double>> scratch_n[adaptive_nst];
+                std::vector<std::complex<double>> scratch_g;
+                std::vector<std::complex<double>> scratch_n;
                 std::vector<std::complex<double>> flux_scratch_g[flux_kernels_max];
                 std::vector<std::complex<double>> flux_scratch_n[flux_kernels_max];
                 // raw modes of the extra flux kernels: galaxy, rotated
@@ -896,6 +1028,9 @@ namespace anacal {
                 double en[12 * flux_kernels_max];
                 double erho[12 * flux_kernels_max];
                 double ea[36 * flux_kernels_max];
+                // the direct kernel's basis at the source's own size
+                std::vector<std::complex<double>> dstack;
+                const double inv_s4 = 1.0 / (scale * scale * scale * scale);
                 std::vector<double> psf_scratch;
                 if (native_psf) {
                     psf_scratch.resize(
@@ -926,49 +1061,42 @@ namespace anacal {
                         std::memset(row_ptr, 0, row_size);
                         continue;
                     }
-                    // The adaptive kernel: the interval [k0, k0 + 1]
-                    // holding this source's size, its position t in
-                    // log sigma, and d(t)/d(sigma) for the size
-                    // derivative of the interpolant.
-                    int k0 = 1;
-                    double t = 0.0, dscale = 0.0;
                     double sig_j = this->sigma_arcsec;
                     double dsig1 = 0.0, dsig2 = 0.0;
-                    if (adaptive) {
-                        sig_j = ad->sig[j];
-                        dsig1 = ad->dsig1[j];
-                        dsig2 = ad->dsig2[j];
-                        const double* g = ad->grid;
-                        const int nn = ad->n_nodes;
-                        const double lo = g[1];
-                        const double hi = g[nn - 2];
-                        double s_use = sig_j;
-                        if (!(s_use > lo)) {
-                            s_use = lo;
-                        } else if (!(s_use < hi)) {
-                            s_use = hi;
+                    double dscale = 0.0;        // dt / dsigma, t = sigma^2
+                    // the direct kernel's m00 noise and its t-derivative
+                    double sG = 0.0, sGt = 0.0;
+                    if (direct) {
+                        sig_j = dk->sig[j];
+                        dsig1 = dk->dsig1[j];
+                        dsig2 = dk->dsig2[j];
+                        if (!(sig_j > 0.0) || !(sig_j <= 5.0) ||
+                            !std::isfinite(dsig1) || !std::isfinite(dsig2) ||
+                            (dk->serr && !std::isfinite(dk->serr[j]))) {
+                            // no usable size: the row is skipped
+                            std::memset(row_ptr, 0, row_size);
+                            continue;
                         }
-                        k0 = static_cast<int>(
-                            std::upper_bound(g + 1, g + nn - 1, s_use) - g
-                        ) - 1;
-                        if (k0 > nn - 3) {
-                            k0 = nn - 3;
+                        direct_shapelet_stack(
+                            *dgrid, ncol, scale, sig_j, dstack
+                        );
+                        // the modes come out as d / dt; d / dsigma =
+                        // 2 sigma d / dt
+                        dscale = 2.0 * sig_j;
+                        for (std::size_t idx = 0; idx < nf; ++idx) {
+                            const std::complex<double>* f =
+                                dstack.data() + idx * ncol_f;
+                            const double e = f[0].real();
+                            const double de = f[ncol].real();
+                            const double w = dk->weight[idx];
+                            sG += w * e * e;
+                            sGt += 2.0 * w * e * de;
                         }
-                        const double h = std::log(g[k0 + 1] / g[k0]);
-                        t = std::log(s_use / g[k0]) / h;
-                        dscale = 1.0 / (h * s_use);
                     }
-                    // the nst filter stacks of this source (nodes
-                    // k0 - 1 .. k0 + 2 for the adaptive kernel)
-                    const std::complex<double>* fg[adaptive_nst] = {
-                        fg_ptr, nullptr, nullptr, nullptr
-                    };
-                    const std::complex<double>* fn[adaptive_nst] = {
-                        fn_ptr, nullptr, nullptr, nullptr
-                    };
-                    const std::complex<double>* fsrc[adaptive_nst] = {
-                        filt_ptr, nullptr, nullptr, nullptr
-                    };
+                    const std::complex<double>* fg = fg_ptr;
+                    const std::complex<double>* fn = fn_ptr;
+                    const std::complex<double>* fsrc =
+                        direct ? dstack.data() : filt_ptr;
                     const std::complex<double>* ffg[flux_kernels_max] = {
                         nullptr, nullptr, nullptr, nullptr
                     };
@@ -986,19 +1114,6 @@ namespace anacal {
                             ffg[k] = flux_fg[k].data();
                             if (has_noise && !spectral) {
                                 ffn[k] = flux_fn[k].data();
-                            }
-                        }
-                    }
-                    if (adaptive) {
-                        for (int k = 0; k < nst; ++k) {
-                            const std::size_t node =
-                                static_cast<std::size_t>(k0 - 1 + k);
-                            fsrc[k] = filt_ptr + node * stack;
-                            if (!native_psf) {
-                                fg[k] = fg_table.data() + node * stack;
-                                if (has_noise && !spectral) {
-                                    fn[k] = fn_table.data() + node * stack;
-                                }
                             }
                         }
                     }
@@ -1066,13 +1181,11 @@ namespace anacal {
                         img_obj.fft();
                         const std::vector<std::complex<double>> parr =
                             img_obj.draw_f_vec();
-                        for (int k = 0; k < nst; ++k) {
-                            deconvolve_filter_into(
-                                fsrc[k], parr, scale, klim,
-                                nky, nkx, ncol, scratch_g[k]
-                            );
-                            fg[k] = scratch_g[k].data();
-                        }
+                        deconvolve_filter_into(
+                            fsrc, parr, scale, klim,
+                            nky, nkx, ncol_f, scratch_g
+                        );
+                        fg = scratch_g.data();
                         for (int k = 0; k < n_flux; ++k) {
                             deconvolve_filter_into(
                                 flux_filt_ptr[k], parr, scale, klim,
@@ -1085,13 +1198,11 @@ namespace anacal {
                             img_obj.rotate90_f();
                             const std::vector<std::complex<double>> parr_n =
                                 img_obj.draw_f_vec();
-                            for (int k = 0; k < nst; ++k) {
-                                deconvolve_filter_into(
-                                    fsrc[k], parr_n, scale, klim,
-                                    nky, nkx, ncol, scratch_n[k]
-                                );
-                                fn[k] = scratch_n[k].data();
-                            }
+                            deconvolve_filter_into(
+                                fsrc, parr_n, scale, klim,
+                                nky, nkx, ncol_f, scratch_n
+                            );
+                            fn = scratch_n.data();
                             for (int k = 0; k < n_flux; ++k) {
                                 deconvolve_filter_into(
                                     flux_filt_ptr[k], parr_n, scale, klim,
@@ -1101,27 +1212,35 @@ namespace anacal {
                             }
                         }
                     }
-                    const std::complex<double>* fadd[adaptive_nst] = {
-                        nullptr, nullptr, nullptr, nullptr
-                    };
-                    const std::complex<double>* frho[adaptive_nst] = {
-                        nullptr, nullptr, nullptr, nullptr
-                    };
+                    if (direct && !native_psf) {
+                        // constant PSF: only the basis is per source
+                        deconvolve_filter_into(
+                            fsrc, parr_c, scale, klim,
+                            nky, nkx, ncol_f, scratch_g
+                        );
+                        fg = scratch_g.data();
+                        if (has_noise && !spectral) {
+                            deconvolve_filter_into(
+                                fsrc, parr_nc, scale, klim,
+                                nky, nkx, ncol_f, scratch_n
+                            );
+                            fn = scratch_n.data();
+                        }
+                    }
                     if (spectral) {
-                        if (native_psf || adaptive) {
-                            // per-cell kernels, per-source deconvolution:
-                            // the noise fields are one fixed realization
-                            // shared with the detection stage, so the
-                            // kernels stay those of the cell (rk_cell,
-                            // built once above) and only the filter
-                            // fg = chi / p follows this source's PSF
-                            // (and, adaptive, its kernel size)
-                            for (int k = 0; k < nst; ++k) {
-                                spectral_noise_filters(
-                                    fg[k], nky, nkx, ncol, rk_cell,
-                                    fimg_add[k], fimg_rho[k]
-                                );
-                            }
+                        // per-cell kernels, per-source deconvolution: the
+                        // noise fields are one fixed realization shared
+                        // with the detection stage, so the kernels stay
+                        // those of the cell (rk_cell, built once above)
+                        // and only the filter fg = chi / p follows this
+                        // source's PSF and kernel size
+                        if (native_psf || direct) {
+                            spectral_noise_filters(
+                                fg, nky, nkx, ncol_f, rk_cell,
+                                fimg_add, fimg_rho
+                            );
+                        }
+                        if (native_psf) {
                             for (int k = 0; k < n_flux; ++k) {
                                 spectral_noise_filters(
                                     ffg[k], nky, nkx, ncol, rk_cell,
@@ -1129,18 +1248,14 @@ namespace anacal {
                                 );
                             }
                         }
-                        for (int k = 0; k < nst; ++k) {
-                            fadd[k] = fimg_add[k].data();
-                            frho[k] = fimg_rho[k].data();
-                        }
                         for (int k = 0; k < n_flux; ++k) {
                             ffadd[k] = flux_add[k].data();
                             ffrho[k] = flux_rho[k].data();
                         }
                     }
                     const ModesDs xg = this->measure_at(
-                        img_obj, gal_array, fg, ncol, nst, t, dscale,
-                        det_r(j).y, det_r(j).x, ffg, n_flux, eg
+                        img_obj, gal_array, fg, ncol, dscale,
+                        det_r(j).y, det_r(j).x, ffg, n_flux, eg, direct
                     );
                     FpfsShapelets x = xg.v;
                     FpfsShapelets dxds = xg.ds;
@@ -1150,19 +1265,19 @@ namespace anacal {
                         // the role of image noise, so its modes join the
                         // image's for the value AND the analytic response
                         const ModesDs xphi = this->measure_at(
-                            img_obj, *noise2_array, frho,
-                            ncol, nst, t, dscale,
-                            det_r(j).y, det_r(j).x, ffrho, n_flux, erho
+                            img_obj, *noise2_array, fimg_rho.data(),
+                            ncol, dscale,
+                            det_r(j).y, det_r(j).x, ffrho, n_flux, erho, direct
                         );
                         // value: image + filler + added noise; response:
                         // the analytic response of image + filler plus
                         // the assigned response of the noise
                         ModesDs xw, xk1, xk2;
                         this->measure_noise_spectral(
-                            img_obj, *noise_array, fadd,
-                            ncol, nst, t, dscale,
+                            img_obj, *noise_array, fimg_add.data(),
+                            ncol, dscale,
                             det_r(j).y, det_r(j).x, xw, xk1, xk2,
-                            ffadd, n_flux, ea
+                            ffadd, n_flux, ea, direct
                         );
                         const FpfsShapelets xs = xg.v + xphi.v;
                         x = xs + xw.v;
@@ -1174,8 +1289,8 @@ namespace anacal {
                         if (has_noise) {
                             const ModesDs xn = this->measure_at(
                                 img_obj, *noise_array, fn,
-                                ncol, nst, t, dscale,
-                                det_r(j).y, det_r(j).x, ffn, n_flux, en
+                                ncol, dscale,
+                                det_r(j).y, det_r(j).x, ffn, n_flux, en, direct
                             );
                             x = xg.v + xn.v;
                             dxds = xg.ds + xn.ds;
@@ -1183,7 +1298,7 @@ namespace anacal {
                         }
                         dgr = measure_shapelets_dg(x, yn);
                     }
-                    if (adaptive) {
+                    if (direct) {
                         // the kernel size moves with the shear: the
                         // measured value's derivative along sigma times
                         // dsigma/dg, for every mode that carries a
@@ -1223,16 +1338,7 @@ namespace anacal {
                         row.q1 = qnan;
                         row.q2 = qnan;
                     }
-                    if (!adaptive) {
-                        row.m00_err = std_m00;
-                        row.flux = sh.m00 * factor0;
-                        row.dflux_dg1 = sh.dm00_dg1 * factor0;
-                        row.dflux_dg2 = sh.dm00_dg2 * factor0;
-                        row.flux_err = flux_err0;
-                        row.s2n = row.flux / flux_err0;
-                        row.ds2n_dg1 = row.dflux_dg1 / flux_err0;
-                        row.ds2n_dg2 = row.dflux_dg2 / flux_err0;
-                    } else {
+                    if (direct) {
                         // the flux factor (m00_to_flux) and the mode
                         // noise follow the source's kernel size, so both
                         // carry a dsigma/dg term
@@ -1242,18 +1348,10 @@ namespace anacal {
                         const double dfactor = m00_flux_dfactor(
                             sig_j, this->sigma_psf
                         );
-                        const double* sg = ad->std_grid + (k0 - 1);
-                        double cw[adaptive_nst], cdw[adaptive_nst];
-                        catmull_rom(t, cw, cdw);
-                        double std_j = 0.0, dstd_ds = 0.0;
-                        for (int k = 0; k < adaptive_nst; ++k) {
-                            std_j += cw[k] * sg[k];
-                            dstd_ds += cdw[k] * sg[k];
-                        }
-                        dstd_ds *= dscale;
-                        const double ferr_raw = m00_to_flux(
-                            std_j, sig_j, this->sigma_psf
-                        );
+                        const double std_j = std::sqrt(sG * inv_s4);
+                        const double dstd_ds = (std_j > 0.0)
+                            ? sGt * inv_s4 * dscale / (2.0 * std_j) : 0.0;
+                        const double ferr_raw = std_j * factor;
                         const bool floored = !(ferr_raw > flux_err_min);
                         const double ferr = floored ? flux_err_min : ferr_raw;
                         const double dferr_ds = floored
@@ -1264,17 +1362,66 @@ namespace anacal {
                             sh.dm00_dg1 * factor + sh.m00 * dfactor * dsig1;
                         row.dflux_dg2 =
                             sh.dm00_dg2 * factor + sh.m00 * dfactor * dsig2;
-                        row.flux_err = ferr;
-                        row.s2n = row.flux / ferr;
-                        row.ds2n_dg1 = row.dflux_dg1 / ferr
-                            - row.flux * dferr_ds * dsig1 / (ferr * ferr);
-                        row.ds2n_dg2 = row.dflux_dg2 / ferr
-                            - row.flux * dferr_ds * dsig2 / (ferr * ferr);
-                        AfpfsCatRow& arow =
-                            *reinterpret_cast<AfpfsCatRow*>(row_ptr);
-                        arow.sigma = sig_j;
-                        arow.dsigma_dg1 = dsig1;
-                        arow.dsigma_dg2 = dsig2;
+                        double err = ferr;
+                        double derr1 = dferr_ds * dsig1;
+                        double derr2 = dferr_ds * dsig2;
+                        if (dk->serr != nullptr) {
+                            // add the size's noise, (dF/dt) sigma2_err
+                            const double t = sig_j * sig_j;
+                            const double sp2 =
+                                this->sigma_psf * this->sigma_psf;
+                            const double b = 0.5 * (1.0 - sp2 / t);
+                            const double db =
+                                0.5 * sp2 / (t * t) * 2.0 * sig_j;
+                            const double dm = sh.m00 - sh.m20;
+                            const double ft =
+                                4.0 * M_PI * (sh.m00 - b * dm);
+                            const double dft1 = 4.0 * M_PI * (
+                                sh.dm00_dg1
+                                - b * (sh.dm00_dg1 - sh.dm20_dg1)
+                                - db * dsig1 * dm
+                            );
+                            const double dft2 = 4.0 * M_PI * (
+                                sh.dm00_dg2
+                                - b * (sh.dm00_dg2 - sh.dm20_dg2)
+                                - db * dsig2 * dm
+                            );
+                            const double es = ft * dk->serr[j];
+                            const double des1 =
+                                dft1 * dk->serr[j] + ft * dk->dserr1[j];
+                            const double des2 =
+                                dft2 * dk->serr[j] + ft * dk->dserr2[j];
+                            err = std::sqrt(ferr * ferr + es * es);
+                            derr1 = (ferr * derr1 + es * des1) / err;
+                            derr2 = (ferr * derr2 + es * des2) / err;
+                            row.dflux_err_dg1 = derr1;
+                            row.dflux_err_dg2 = derr2;
+                        } else {
+                            row.dflux_err_dg1 = 0.0;
+                            row.dflux_err_dg2 = 0.0;
+                        }
+                        row.flux_err = err;
+                        row.s2n = row.flux / err;
+                        row.ds2n_dg1 = row.dflux_dg1 / err
+                            - row.flux * derr1 / (err * err);
+                        row.ds2n_dg2 = row.dflux_dg2 / err
+                            - row.flux * derr2 / (err * err);
+                        DirectCatRow& drow =
+                            *reinterpret_cast<DirectCatRow*>(row_ptr);
+                        drow.sigma = sig_j;
+                        drow.dsigma_dg1 = dsig1;
+                        drow.dsigma_dg2 = dsig2;
+                    } else {
+                        row.m00_err = std_m00;
+                        row.flux = sh.m00 * factor0;
+                        row.dflux_dg1 = sh.dm00_dg1 * factor0;
+                        row.dflux_dg2 = sh.dm00_dg2 * factor0;
+                        row.flux_err = flux_err0;
+                        row.dflux_err_dg1 = 0.0;
+                        row.dflux_err_dg2 = 0.0;
+                        row.s2n = row.flux / flux_err0;
+                        row.ds2n_dg1 = row.dflux_dg1 / flux_err0;
+                        row.ds2n_dg2 = row.dflux_dg2 / flux_err0;
                     }
                     // The extra flux kernels: the same value / response
                     // assembly as the fixed kernel above, of which only
@@ -1282,24 +1429,14 @@ namespace anacal {
                     // as a fixed kernel of that size, so the family is
                     // identical to that kernel's).
                     for (int k = 0; k < n_flux; ++k) {
-                        FpfsShapelets xk = combine_stacks(
-                            eg + k * ncol, ncol, ncol, 1, 0.0, 0.0
-                        ).v;
+                        FpfsShapelets xk = load_modes(eg + k * ncol, ncol).v;
                         FpfsShapeletsResponse dgk;
                         if (spectral) {
-                            const FpfsShapelets xphi_k = combine_stacks(
-                                erho + k * ncol, ncol, ncol, 1, 0.0, 0.0
-                            ).v;
+                            const FpfsShapelets xphi_k = load_modes(erho + k * ncol, ncol).v;
                             const double* a = ea + k * 3 * ncol;
-                            const FpfsShapelets xw_k = combine_stacks(
-                                a, ncol, ncol, 1, 0.0, 0.0
-                            ).v;
-                            const FpfsShapelets xk1_k = combine_stacks(
-                                a + ncol, ncol, ncol, 1, 0.0, 0.0
-                            ).v;
-                            const FpfsShapelets xk2_k = combine_stacks(
-                                a + 2 * ncol, ncol, ncol, 1, 0.0, 0.0
-                            ).v;
+                            const FpfsShapelets xw_k = load_modes(a, ncol).v;
+                            const FpfsShapelets xk1_k = load_modes(a + ncol, ncol).v;
+                            const FpfsShapelets xk2_k = load_modes(a + 2 * ncol, ncol).v;
                             const FpfsShapelets xs_k = xk + xphi_k;
                             xk = xs_k + xw_k;
                             dgk = measure_shapelets_dg(xs_k);
@@ -1307,9 +1444,7 @@ namespace anacal {
                         } else {
                             std::optional<FpfsShapelets> yn_k = std::nullopt;
                             if (has_noise) {
-                                const FpfsShapelets xn_k = combine_stacks(
-                                    en + k * ncol, ncol, ncol, 1, 0.0, 0.0
-                                ).v;
+                                const FpfsShapelets xn_k = load_modes(en + k * ncol, ncol).v;
                                 xk = xk + xn_k;
                                 yn_k = xn_k;
                             }
@@ -1333,57 +1468,44 @@ namespace anacal {
             return out;
         };
 
-        // Combine nst stacks of ncol measured modes (``buf + k * stride``
-        // for stack k) into the interpolated modes and their kernel-size
-        // derivative.  The modes fill the FIRST ncol fields of
+        // The ncol measured modes ``buf``, in the FIRST ncol fields of
         // FpfsShapelets (the field order is that of the basis); with 9
-        // modes the m60, m64c, m64s slots are zero.  One stack (fixed
-        // kernel): the value is the stack itself and the derivative is
-        // zero.  Four stacks (adaptive kernel): the Catmull-Rom cubic
-        // at t through the four nodes, and its slope times ``dscale`` =
-        // dt / dsigma.
+        // modes the m60, m64c, m64s slots are zero.  A fixed kernel: the
+        // size derivative is zero.
         static inline ModesDs
-        combine_stacks(
-            const double* buf, int stride, int ncol, int nst,
-            double t, double dscale
-        ) {
+        load_modes(const double* buf, int ncol) {
+            ModesDs out;
+            out.v = FpfsShapelets{};
+            out.ds = FpfsShapelets{};
+            std::memcpy(&out.v, buf, sizeof(double) * ncol);
+            return out;
+        };
+
+        // Direct kernel: ``buf`` holds the ncol modes, then their ncol
+        // derivatives along t = sigma^2; ``dscale`` = dt / dsigma.
+        static inline ModesDs
+        split_direct(const double* buf, int ncol, double dscale) {
             ModesDs out;
             out.v = FpfsShapelets{};
             out.ds = FpfsShapelets{};
             double* v = reinterpret_cast<double*>(&out.v);
-            if (nst == 1) {
-                std::memcpy(v, buf, sizeof(double) * ncol);
-                return out;
-            }
             double* ds = reinterpret_cast<double*>(&out.ds);
-            double w[adaptive_nst], dw[adaptive_nst];
-            catmull_rom(t, w, dw);
-            for (int k = 0; k < adaptive_nst; ++k) {
-                const double* b = buf + k * stride;
-                for (int i = 0; i < ncol; ++i) {
-                    v[i] += w[k] * b[i];
-                    ds[i] += dw[k] * b[i];
-                }
-            }
             for (int i = 0; i < ncol; ++i) {
-                ds[i] *= dscale;
+                v[i] = buf[i];
+                ds[i] = buf[ncol + i] * dscale;
             }
             return out;
         };
 
-        // One source's modes at (y, x) through nst filters of ncol
-        // columns each (one transform of the cutout, nst filter
-        // passes): the same operations as the loop body of
-        // FpfsImage::measure_source.  Each ``fimg[k]`` is a contiguous
+        // One source's modes at (y, x): the same operations as the loop
+        // body of FpfsImage::measure_source.  ``fimg`` is a contiguous
         // (nky, nkx, ncol) deconvolved filter buffer.
         inline ModesDs
         measure_at(
             Image& img_obj,
             const py::array_t<pixel_t>& gal_array,
-            const std::complex<double>* const* fimg,
+            const std::complex<double>* fimg,
             int ncol,
-            int nst,
-            double t,
             double dscale,
             double y,
             double x,
@@ -1391,7 +1513,10 @@ namespace anacal {
             // flux kernels): raw modes, scaled, into extra_out
             const std::complex<double>* const* extra = nullptr,
             int n_extra = 0,
-            double* extra_out = nullptr
+            double* extra_out = nullptr,
+            // direct kernel: 2 ncol columns, the modes
+            // then their derivatives along t; ``dscale`` = dt / dsigma
+            bool direct = false
         ) const {
             const int y_index = static_cast<int>(std::round(y));
             const int x_index = static_cast<int>(std::round(x));
@@ -1399,11 +1524,10 @@ namespace anacal {
             const double dx = x - x_index;
             img_obj.set_r(gal_array, x_index, y_index, false);
             img_obj.fft();
-            double mm[12 * adaptive_nst];
-            for (int k = 0; k < nst; ++k) {
-                img_obj.measure_into_raw(fimg[k], ncol, dy, dx, mm + k * ncol);
-            }
-            for (int i = 0; i < ncol * nst; ++i) {
+            double mm[24];
+            const int ncol_f = direct ? 2 * ncol : ncol;
+            img_obj.measure_into_raw(fimg, ncol_f, dy, dx, mm);
+            for (int i = 0; i < ncol_f; ++i) {
                 mm[i] *= this->fft_ratio;
             }
             for (int e = 0; e < n_extra; ++e) {
@@ -1413,21 +1537,20 @@ namespace anacal {
                     o[i] *= this->fft_ratio;
                 }
             }
-            return combine_stacks(mm, ncol, ncol, nst, t, dscale);
+            return direct ? split_direct(mm, ncol, dscale)
+                : load_modes(mm, ncol);
         };
 
         // Option-2 noise moments of one source from ONE transform of the
         // pure-noise cutout: the added noise and the two assigned
-        // responses (3 ncol modes per filter stack), same operations as
+        // responses (3 ncol modes), same operations as
         // measure_at.
         inline void
         measure_noise_spectral(
             Image& img_obj,
             const py::array_t<pixel_t>& noise_array,
-            const std::complex<double>* const* add,
+            const std::complex<double>* add,
             int ncol,
-            int nst,
-            double t,
             double dscale,
             double y,
             double x,
@@ -1436,7 +1559,8 @@ namespace anacal {
             ModesDs& xk2,
             const std::complex<double>* const* extra = nullptr,
             int n_extra = 0,
-            double* extra_out = nullptr
+            double* extra_out = nullptr,
+            bool direct = false
         ) const {
             const int y_index = static_cast<int>(std::round(y));
             const int x_index = static_cast<int>(std::round(x));
@@ -1444,14 +1568,14 @@ namespace anacal {
             const double dx = x - x_index;
             img_obj.set_r(noise_array, x_index, y_index, false);
             img_obj.fft();
-            const int n3 = 3 * ncol;
-            double ma[36 * adaptive_nst];
-            for (int k = 0; k < nst; ++k) {
-                img_obj.measure_into_raw(add[k], n3, dy, dx, ma + k * n3);
-            }
-            for (int i = 0; i < n3 * nst; ++i) {
+            // [eta0, tau1, tau2] times the filter columns
+            double ma[72];
+            const int nc_f = direct ? 2 * ncol : ncol;
+            img_obj.measure_into_raw(add, 3 * nc_f, dy, dx, ma);
+            for (int i = 0; i < 3 * nc_f; ++i) {
                 ma[i] *= this->fft_ratio;
             }
+            const int n3 = 3 * ncol;
             for (int e = 0; e < n_extra; ++e) {
                 double* o = extra_out + e * n3;
                 img_obj.measure_into_raw(extra[e], n3, dy, dx, o);
@@ -1459,9 +1583,15 @@ namespace anacal {
                     o[i] *= this->fft_ratio;
                 }
             }
-            xw = combine_stacks(ma, n3, ncol, nst, t, dscale);
-            xk1 = combine_stacks(ma + ncol, n3, ncol, nst, t, dscale);
-            xk2 = combine_stacks(ma + 2 * ncol, n3, ncol, nst, t, dscale);
+            if (direct) {
+                xw = split_direct(ma, ncol, dscale);
+                xk1 = split_direct(ma + nc_f, ncol, dscale);
+                xk2 = split_direct(ma + 2 * nc_f, ncol, dscale);
+            } else {
+                xw = load_modes(ma, ncol);
+                xk1 = load_modes(ma + nc_f, ncol);
+                xk2 = load_modes(ma + 2 * nc_f, ncol);
+            }
             return;
         };
     };

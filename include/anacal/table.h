@@ -89,6 +89,19 @@ struct galRow{
     double fpfs_dm2_dg2;
     double fpfs_dm2_dj1;
     double fpfs_dm2_dj2;
+    // the galaxy's intrinsic variance per axis [arcsec^2] (sigma_g^2 of a
+    // circular Gaussian) from fpfs_m0 and fpfs_m2; see GaussFit::fpfs_size2
+    double fpfs_size2;
+    double fpfs_dsize2_dg1;
+    double fpfs_dsize2_dg2;
+    double fpfs_dsize2_dj1;
+    double fpfs_dsize2_dj2;
+    // its uncertainty, from the noise of m0 and m2
+    double fpfs_size2_err;
+    double fpfs_dsize2_err_dg1;
+    double fpfs_dsize2_err_dg2;
+    double fpfs_dsize2_err_dj1;
+    double fpfs_dsize2_err_dj2;
     double x1_det;
     double x2_det;
     // epochs of the model fit this source actually went through (the
@@ -137,6 +150,8 @@ struct galNumber {
     math::qnumber fpfs_e2;
     math::qnumber fpfs_m0;
     math::qnumber fpfs_m2;
+    math::qnumber fpfs_size2;
+    math::qnumber fpfs_size2_err;
     double ra = 0.0;
     double dec = 0.0;
     double x1_det, x2_det;
@@ -171,6 +186,8 @@ struct galNumber {
         this->fpfs_e2.shift_reference(dx1, dx2);
         this->fpfs_m0.shift_reference(dx1, dx2);
         this->fpfs_m2.shift_reference(dx1, dx2);
+        this->fpfs_size2.shift_reference(dx1, dx2);
+        this->fpfs_size2_err.shift_reference(dx1, dx2);
     };
 
     inline void
@@ -233,6 +250,8 @@ struct galNumber {
         ANACAL_ROW_PUT_Q(fpfs_e2, fpfs_de2, fpfs_e2);
         ANACAL_ROW_PUT_Q(fpfs_m0, fpfs_dm0, fpfs_m0);
         ANACAL_ROW_PUT_Q(fpfs_m2, fpfs_dm2, fpfs_m2);
+        ANACAL_ROW_PUT_Q(fpfs_size2, fpfs_dsize2, fpfs_size2);
+        ANACAL_ROW_PUT_Q(fpfs_size2_err, fpfs_dsize2_err, fpfs_size2_err);
         row.n_epochs = n_epochs;
         row.x1_det = x1_det;
         row.x2_det = x2_det;
@@ -260,6 +279,8 @@ struct galNumber {
         ANACAL_ROW_GET_Q(fpfs_e2, fpfs_de2, fpfs_e2);
         ANACAL_ROW_GET_Q(fpfs_m0, fpfs_dm0, fpfs_m0);
         ANACAL_ROW_GET_Q(fpfs_m2, fpfs_dm2, fpfs_m2);
+        ANACAL_ROW_GET_Q(fpfs_size2, fpfs_dsize2, fpfs_size2);
+        ANACAL_ROW_GET_Q(fpfs_size2_err, fpfs_dsize2_err, fpfs_size2_err);
         x1_det = row.x1_det;
         x2_det = row.x2_det;
         n_epochs = row.n_epochs;

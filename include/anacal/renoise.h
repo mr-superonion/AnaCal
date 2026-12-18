@@ -554,8 +554,13 @@ total_spectrum(const RenoiseKernels& rk) {
 // WHITE noise of the raw per-pixel variance: (1 + c) sum |h|^2 S^d_sym /
 // sum |h|^2 S^d_0.  Replaces the factor 2 of the rotated-noise option in
 // the Task's variance bookkeeping, whose helpers assume white noise.
+// With ``size_power`` >= 0 the same ratio for the (co)variances of the
+// size ratio's moments (see get_smoothed_variance in image.h).
 inline double
-variance_factor(const RenoiseKernels& rk, double sigma_arcsec) {
+variance_factor(
+    const RenoiseKernels& rk, double sigma_arcsec,
+    int size_power = -1
+) {
     const int n = rk.n;
     const int kxl = half_width(n);
     const double dk = 2.0 * M_PI / (n * rk.scale);
@@ -567,7 +572,11 @@ variance_factor(const RenoiseKernels& rk, double sigma_arcsec) {
             const double k1 = i * dk;
             const std::size_t idx = static_cast<std::size_t>(j) * kxl + i;
             const double wgt = (i == 0 || i == n / 2) ? 1.0 : 2.0;
-            const double h2 = std::exp(-(k1 * k1 + k2 * k2) * s2);
+            double h2 = std::exp(-(k1 * k1 + k2 * k2) * s2);
+            if (size_power >= 0) {
+                const double q = (k1 * k1 + k2 * k2) * s2;
+                h2 *= std::pow(2.0 * q, size_power) * h2;
+            }
             den += wgt * h2 * rk.Sd0[idx];
             num += wgt * h2 * total_spectrum_at(rk, idx);
         }

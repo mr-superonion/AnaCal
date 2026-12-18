@@ -43,14 +43,18 @@ pyExportDetector(py::module_& m) {
     detector.def("coadd_smoothed_variance",
         static_cast<double(*)(
             double, double, const py::array_t<double>&,
-            const std::vector<double>&, const std::vector<double>&)>(
+            const std::vector<double>&, const std::vector<double>&, int)>(
                 &coadd_smoothed_variance),
-        "Variance of the band-averaged smoothed image for fixed weights",
+        "Variance of the band-averaged smoothed image for fixed weights; "
+        "with size_power = 0, 1, 2 instead Var(m0), Cov(m0, D), Var(D) of "
+        "the moments of the FPFS size ratio measured on that image, "
+        "D = 2 m0 - m2",
         py::arg("scale"),
         py::arg("sigma_arcsec"),
         py::arg("psf_array"),
         py::arg("variance"),
-        py::arg("weights")
+        py::arg("weights"),
+        py::arg("size_power") = -1
     );
 }
 

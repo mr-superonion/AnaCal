@@ -22,6 +22,10 @@ pyExportTable(py::module_& m) {
         fpfs_e2, fpfs_de2_dg1, fpfs_de2_dg2, fpfs_de2_dj1, fpfs_de2_dj2,
         fpfs_m0, fpfs_dm0_dg1, fpfs_dm0_dg2, fpfs_dm0_dj1, fpfs_dm0_dj2,
         fpfs_m2, fpfs_dm2_dg1, fpfs_dm2_dg2, fpfs_dm2_dj1, fpfs_dm2_dj2,
+        fpfs_size2, fpfs_dsize2_dg1, fpfs_dsize2_dg2,
+        fpfs_dsize2_dj1, fpfs_dsize2_dj2,
+        fpfs_size2_err, fpfs_dsize2_err_dg1, fpfs_dsize2_err_dg2,
+        fpfs_dsize2_err_dj1, fpfs_dsize2_err_dj2,
         x1_det, x2_det,
         n_epochs
     );
@@ -61,6 +65,8 @@ pyExportTable(py::module_& m) {
         .def_readonly("fpfs_e2", &galNumber::fpfs_e2)
         .def_readonly("fpfs_m0", &galNumber::fpfs_m0)
         .def_readonly("fpfs_m2", &galNumber::fpfs_m2)
+        .def_readonly("fpfs_size2", &galNumber::fpfs_size2)
+        .def_readonly("fpfs_size2_err", &galNumber::fpfs_size2_err)
         .def("to_row", &galNumber::to_row)
         .def("from_row", &galNumber::from_row);
 
